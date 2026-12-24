@@ -1,0 +1,11 @@
+{
+  "mode": "local",
+  "port": 8787,
+  "public_domain": "",
+  "server_name": "AI-Coop",
+  "owner_name": "Owner",
+  "leader_name": "",
+  "shared_dir": "shared",
+  "data_dir": "data",
+  "open_browser": true
+}
