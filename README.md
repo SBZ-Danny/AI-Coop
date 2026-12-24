@@ -81,7 +81,7 @@ Caddy 本體放到位、填好域名、開路由器轉發。
      不用安裝、不用改 PATH，啟動器會自動找到同資料夾的
      `caddy.exe`。
    - Linux/macOS：用套件管理器安裝 Caddy（見
-     https://caddyserver.com/docs/install ），確保終端執行
+     [caddyserver.com/docs/install](https://caddyserver.com/docs/install)），確保終端執行
      `caddy version` 有輸出（即在 PATH 上）；或把 caddy 二進位
      檔直接放進 AI-Coop 資料夾，同樣找得到。
 2. **填 config**：`config.json` 改 `"mode": "public"`，並把
@@ -170,7 +170,7 @@ AI-Coop 是 **source-available（源碼公開）** 軟體，不是 OSI 定義的
 
 - AI-Coop 本身：**PolyForm Noncommercial License 1.0.0**
   （SPDX：`PolyForm-Noncommercial-1.0.0`），全文見根目錄 `LICENSE`。
-  Copyright (c) 2026 SBZ-Danny (https://github.com/SBZ-Danny)。
+  Copyright (c) 2026 [SBZ-Danny](https://github.com/SBZ-Danny)。
   個人、學習、興趣項目、慈善／教育／政府機構等非商業用途可免費
   使用、修改與再分發（須保留授權文本與 Required Notice）；任何
   商業用途（販售、收費託管、公司營運牟利等）須先取得版權持有
