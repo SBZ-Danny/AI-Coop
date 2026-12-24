@@ -35,9 +35,6 @@
 
 ![審核日誌](https://raw.githubusercontent.com/SBZ-Danny/AI-Coop/main/docs/screenshots/audit-log.png)
 
-**綜合示範**：審核日誌、路徑跳轉、Markdown 編輯與圖片預覽四合一。
-
-![四合一綜合示範](https://raw.githubusercontent.com/SBZ-Danny/AI-Coop/main/docs/screenshots/4-in-1.png)
 
 ## 快速開始
 
