@@ -1,0 +1,22 @@
+# Runtime data and secrets: never commit these.
+data/
+shared/*
+!shared/README.txt
+config.json
+caddy.exe
+caddy
+Caddyfile
+__pycache__/
+*.log
+*.done
+
+
+
+
+
+
+
+
+
+
+
