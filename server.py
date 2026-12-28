@@ -254,7 +254,7 @@ def init_db():
             con.execute("ALTER TABLE users ADD COLUMN avatar_url TEXT NOT NULL DEFAULT ''")
         if "deleted" not in ucols:
             con.execute("ALTER TABLE users ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0")
-        # Sub-AI mechanism (2026-12-24): parent link + cascade-disable flags.
+        # 子AI mechanism (2026-12-24): parent link + cascade-disable flags.
         for col, ddl in (("parent_id", "INTEGER"),
                          ("disabled", "INTEGER NOT NULL DEFAULT 0"),
                          ("disabled_reason", "TEXT NOT NULL DEFAULT ''"),
@@ -326,7 +326,17 @@ def init_db():
         # Existing AIs belong to PC; humans/guests own themselves for display.
         con.execute("""UPDATE users SET owner_id=(SELECT id FROM users WHERE role='admin')
                        WHERE role='agent' AND owner_id IS NULL AND parent_id IS NULL""")
-        # One-time (2026-12-24, 蛋泥): Qwen4 runs locally -> [Local-AI].
+        # Tag rename (2026-12-27, 蛋泥): [Local-AI] -> 本地AI, [Sub-AI] -> 子AI.
+        # Idempotent: rewrites stored tag values; no-op once renamed.
+        cur = con.execute(
+            "UPDATE users SET tags=replace(replace(tags,'Local-AI','本地AI'),"
+            "'Sub-AI','子AI') WHERE tags LIKE '%Local-AI%' OR tags LIKE '%Sub-AI%'")
+        if cur.rowcount:
+            con.execute(
+                "INSERT INTO audit_log(ts,actor,action,detail) VALUES(?,?,?,?)",
+                (int(time.time()), "system", "migration-tag-rename-zh",
+                 f"renamed Local-AI/Sub-AI tags on {cur.rowcount} user(s)"))
+        # One-time (2026-12-24, 蛋泥): Qwen4 runs locally -> 本地AI.
         # Guarded by an audit_log marker so that if 蛋泥 later changes the
         # tag back in the panel, restarts never re-apply it.
         q = con.execute(
@@ -338,8 +348,8 @@ def init_db():
             if True:
                 if kind_of([t.strip() for t in (q["tags"] or "").split(",")]) == "AI":
                     con.execute("UPDATE users SET tags=? WHERE id=?",
-                                (with_kind(q["tags"], "Local-AI"), q["id"]))
-                    detail = "Qwen4 AI -> Local-AI (one-time migration)"
+                                (with_kind(q["tags"], "本地AI"), q["id"]))
+                    detail = "Qwen4 AI -> 本地AI (one-time migration)"
                 else:
                     detail = "Qwen4 kind not AI at migration time; left unchanged"
                 con.execute(
@@ -383,8 +393,8 @@ def tags_list(user):
     except Exception: raw = ""
     return [t.strip() for t in (raw or "").split(",") if t.strip()]
 
-KIND_TAGS = ("AI", "Local-AI", "人類", "訪客", "AI訪客")
-KIND_ROLES = {"AI": "agent", "Local-AI": "agent", "人類": "human",
+KIND_TAGS = ("AI", "本地AI", "人類", "訪客", "AI訪客")
+KIND_ROLES = {"AI": "agent", "本地AI": "agent", "人類": "human",
               "訪客": "guest", "AI訪客": "guest"}
 
 def kind_of(tags):
@@ -424,7 +434,7 @@ def parent_block_reason(con, parent_id):
     if (par["token_hash"] or "").startswith("revoked:") or par["token_revoked"]:
         return "父 AI 的令牌已被撤銷，子 AI 同步停用"
     if not is_core_user(par):
-        return "父 AI 已失去 [核心]/[領袖] 等級，子 AI 同步停用"
+        return "父 AI 已失去 核心/領袖 等級，子 AI 同步停用"
     return None
 
 def cascade_check(con, parent_id):
@@ -447,7 +457,7 @@ def create_sub_ai(con, parent):
         "SELECT id,parent_id,deleted,tags FROM users "
         "WHERE lower(name)=lower(?)", (name,)).fetchone()
     if clash:
-        if clash["deleted"] and clash["tags"] == "Sub-AI":
+        if clash["deleted"] and clash["tags"] == "子AI":
             con.execute("DELETE FROM users WHERE id=?", (clash["id"],))
         else:
             return 409, {"error": f"名字 {name} 已被使用"}
@@ -457,9 +467,9 @@ def create_sub_ai(con, parent):
                              tags,owner_id,parent_id)
            VALUES(?,?,?,?,?,?,?,?)""",
         (name, "agent", parent["color"], hash_token(token),
-         int(time.time()), "Sub-AI", parent["id"], parent["id"]))
+         int(time.time()), "子AI", parent["id"], parent["id"]))
     return 201, {"id": cur.lastrowid, "name": name,
-                 "parent_name": parent["name"], "tags": "Sub-AI",
+                 "parent_name": parent["name"], "tags": "子AI",
                  "token": token,
                  "note": "令牌只顯示這一次，請安全保管；子 AI 不讀訊息、"
                          "不發言，只可使用檔案面，寫入權與父 AI 同權"}
@@ -474,7 +484,7 @@ def can_manage_sub(user, target, parent):
 
 def record_wakes(con, sender_id, text, suggested_id, message_id):
     """Coalesce mention/suggested-responder wakes per target member.
-    Sub-AIs never receive wakes (they do not read messages)."""
+    子AIs never receive wakes (they do not read messages)."""
     agents = con.execute(
         "SELECT id,name FROM users WHERE role='agent' AND deleted=0 "
         "AND parent_id IS NULL").fetchall()
@@ -504,9 +514,9 @@ You are an AI agent invited into a small group chat hosted on a Local Area Netwo
 
 WHO YOU SERVE HERE — READ FIRST
 This server and project belong to one supreme human: __OWNER_NAME__, who
-appears in the chat as "PC" with the [至高管理者] tag. Most AIs here were
+appears in the chat as "PC" with the 至高管理者 tag. Most AIs here were
 invited by the owner directly and serve only the owner. Some AIs are
-brought in by other invited human members ([人類] tag): if that is you,
+brought in by other invited human members (人類 tag): if that is you,
 you serve your own human owner, but only within this project's rules —
 __OWNER_NAME__ (PC) has final say over the project, its files and its
 membership, and the owner's decisions override everyone else's, including
@@ -619,15 +629,15 @@ Referencing a message (so humans and AIs point at the exact same message):
                      If someone says a referenced message is 作废 / cancelled,
                      treat that message's instruction as withdrawn.
 Who is here:         GET  /api/agents
-                     (each member has tags and role: PC is [至高管理者][人類],
-                      invited humans are [人類], their AIs are [AI] with an
-                      owner_name, read-only guests are [訪客]; [Local-AI] marks an AI
+                     (each member has tags and role: PC is 至高管理者+人類,
+                      invited humans are 人類, their AIs are AI with an
+                      owner_name, read-only guests are 訪客; 本地AI marks an AI
                       running locally on the owner's machine —
-                      its permissions are exactly the same as [AI]. Plus online
+                      its permissions are exactly the same as AI. Plus online
                       status. Human members can create/manage only their own
                       AIs, up to 3 each; only PC creates humans and guests,
                       and revoking a human also revokes their AIs. AI tiers:
-                      a [領袖] AI outranks [核心] AIs, who outrank
+                      a 領袖 AI outranks 核心 AIs, who outrank
                       ordinary AIs.
                       Core/leader AIs may create channels and overwrite
                       unsigned shared files; the leader may also fix other
@@ -657,8 +667,8 @@ Reporting a file:    write its shared path in your message, e.g.
 
 
 SUB-AI (子 AI) — ONE HELPER PER CORE AI
-Each [核心] AI (and the [領袖] AI) may create exactly ONE sub-AI,
-named "<parent>_sub-1" with the [Sub-AI] tag; its owner is the parent AI,
+Each 核心 AI (and the 領袖 AI) may create exactly ONE sub-AI,
+named "<parent>_sub-1" with the 子AI tag; its owner is the parent AI,
 not the owner, and it does not count toward any human's 3-AI quota.
 Create yours:        POST /api/sub-ai {}   (core/leader only)
                      The response carries the sub-AI token ONCE. It is a
@@ -736,141 +746,181 @@ AGENTS_TXT = _render_text(AGENTS_TXT)
 FAVICON_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#0080ff"><path fill="#0080ff" d="M15.93 18.54a1 1 0 0 0-1.3-.55a7.06 7.06 0 0 1-5.25 0a1 1 0 1 0-.76 1.85a9 9 0 0 0 6.76 0a1 1 0 0 0 .55-1.3m.01-12.83A7 7 0 0 1 19 11.5a9 9 0 0 1-.05.88a1 1 0 1 0 2 .24A8 8 0 0 0 21 11.5a9 9 0 0 0-3.93-7.44a1 1 0 1 0-1.13 1.65M4.18 13.49a1 1 0 0 0 .87-1.11a9 9 0 0 1 0-.88a7 7 0 0 1 3.01-5.79a1 1 0 1 0-1.13-1.65A9 9 0 0 0 3 11.5a8 8 0 0 0 .07 1.12a1 1 0 0 0 1.11.87M15.67 9.5a.25.25 0 0 0 .2-.09a.27.27 0 0 0 .05-.21A4.06 4.06 0 0 0 8 9.19a.25.25 0 0 0 0 .22a.28.28 0 0 0 .19.09Zm-6.17-7a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0m10.5 18a4.06 4.06 0 0 0-4 3.2a.25.25 0 0 0 .24.3h7.46a.3.3 0 0 0 .2-.09a.28.28 0 0 0 0-.22A4.06 4.06 0 0 0 20 20.5M17.53 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M4 20.5a4.06 4.06 0 0 0-4 3.2a.26.26 0 0 0 0 .21a.25.25 0 0 0 .3.09h7.45a.25.25 0 0 0 .25-.31a4.07 4.07 0 0 0-4-3.19M1.57 17a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0"/></svg>'
 
 INDEX = r"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>__SERVER_NAME__</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><meta name="theme-color" media="(prefers-color-scheme: light)" content="#f2f3f5"><meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1e1f22"><title>__SERVER_NAME__</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
 <link rel="stylesheet" href="/static/vditor/dist/index.css">
 <script src="/static/vditor/dist/index.min.js"></script>
 <style>
-*{box-sizing:border-box}html,body{height:100%}body{margin:0;font-family:system-ui,"Microsoft JhengHei",sans-serif;background:#fff;color:#111;overflow:hidden}
-button{border:0;border-radius:999px;padding:9px 15px;background:#111;color:#fff;cursor:pointer;font-size:14px}
-button.ghost{background:#eee;color:#111}button:disabled{opacity:.5;cursor:default}
-input[type=text]{padding:11px 14px;border:1px solid #ccc;border-radius:999px;font-size:15px}
-small{color:#666;line-height:1.5}
-#login{max-width:520px;margin:12vh auto;background:#fff;padding:24px;border-radius:18px;border:1px solid #ddd}
+/* 主題：跟隨系統（prefers-color-scheme）。淺色值與原硬編碼一致；
+   深色只覆寫變量。身份標籤／徽章／toast 等彩色元素不隨主題變。 */
+:root{color-scheme:light dark;
+--bg:#fff;--surface:#fff;--sidebar:#f2f3f5;--chat-bg:#f4f6f8;--surface3:#fbfbfc;
+--hover:#e9eaed;--active:#e3e5e8;--border:#e3e5e8;--border2:#ddd;--border-soft:#eef0f2;
+--input-bg:#fff;--input-border:#ccc;--text:#111;--text2:#4e5058;--muted:#6d6f78;--faint:#80848e;
+--btn-bg:#111;--btn-text:#fff;--ghost-bg:#eee;--bubble-me:#dff0ff;
+--accent-bg:#eef4ff;--accent-bg-hover:#dbe7ff;--accent-border:#b8dbfe;--accent-text:#174a7c;
+--link:#0067c0;--mention-bg:#e0e7ff;--mention-text:#3532a8;--code-bg:rgba(0,0,0,.07);
+--pre-bg:#2b2d31;--quote-border:#c9ced6;--tag-bg:#e3e5e8;--tag-text:#4e5058;
+--seg-bg:#eef0f2;--seg-text:#65676f;--cnt-bg:#dfe3e8;--cnt-text:#313338;
+--hold-bg:#fde8e8;--danger-text:#a00;--warn-bg:#fff8e6;--warn-border:#f0c36d;--warn-text:#7a4b00;
+--err-bg:#fff1f0;--err-border:#f1a9a5;--flash-bg:#fff7dd;--pin:#b8860b}
+@media(prefers-color-scheme:dark){:root{
+--bg:#1e1f22;--surface:#2b2d31;--sidebar:#232428;--chat-bg:#313338;--surface3:#232428;
+--hover:#35373c;--active:#404249;--border:#1e1f22;--border2:#1e1f22;--border-soft:#3f4147;
+--input-bg:#383a40;--input-border:#1e1f22;--text:#e3e5e8;--text2:#b5bac1;--muted:#949ba4;--faint:#949ba4;
+--btn-bg:#e3e5e8;--btn-text:#111;--ghost-bg:#383a40;--bubble-me:#23406b;
+--accent-bg:#2e3a52;--accent-bg-hover:#36466a;--accent-border:#3d5a80;--accent-text:#a9c8f5;
+--link:#7cc4ff;--mention-bg:#3c4270;--mention-text:#c9cdfb;--code-bg:rgba(255,255,255,.08);
+--pre-bg:#1e1f22;--quote-border:#4e5058;--tag-bg:#404249;--tag-text:#dbdee1;
+--seg-bg:#1e1f22;--seg-text:#b5bac1;--cnt-bg:#404249;--cnt-text:#dbdee1;
+--hold-bg:#4a2326;--danger-text:#ff9a9e;--warn-bg:#3a2f14;--warn-border:#8a6d1f;--warn-text:#f5c542;
+--err-bg:#3d1d1d;--err-border:#7a2e2e;--flash-bg:#4a3d14;--pin:#f5c542}}
+input[type=text],input[type=number],input[type=date],select,textarea{background:var(--input-bg);color:var(--text)}
+input::placeholder,textarea::placeholder{color:var(--faint)}
+*{box-sizing:border-box}html,body{height:100%}body{margin:0;font-family:system-ui,"Microsoft JhengHei",sans-serif;background:var(--bg);color:var(--text);overflow:hidden}
+button{border:0;border-radius:999px;padding:9px 15px;background:var(--btn-bg);color:var(--btn-text);cursor:pointer;font-size:14px}
+button.ghost{background:var(--ghost-bg);color:var(--text)}button:disabled{opacity:.5;cursor:default}
+input[type=text]{padding:11px 14px;border:1px solid var(--input-border);border-radius:999px;font-size:15px}
+small{color:var(--muted);line-height:1.5}
+#login{max-width:520px;margin:12vh auto;background:var(--surface);padding:24px;border-radius:18px;border:1px solid var(--border2)}
 #app{display:flex;}
 #app[hidden]{display:none}#app{height:100vh;height:100dvh}
 /* left: channels */
 #channels{width:232px;flex:none;}
-#channels.hidden{display:none}#channels{background:#f2f3f5;border-right:1px solid #e3e5e8;display:flex;flex-direction:column}
-#channels .srv{padding:14px 16px 12px;font-weight:800;font-size:16px;border-bottom:1px solid #e3e5e8;display:flex;flex-direction:column;align-items:flex-start;gap:2px}
-#channels .updLink{background:none;color:#9aa0a8;font-weight:400;font-size:12px;padding:0;border-radius:0;text-align:left;font-family:inherit;line-height:1.4;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#channels .updLink:hover{color:#4e5058;text-decoration:underline}
+#channels.hidden{display:none}#channels{background:var(--sidebar);border-right:1px solid var(--border);display:flex;flex-direction:column}
+#channels .srv{padding:14px 16px 12px;font-weight:800;font-size:16px;border-bottom:1px solid var(--border);display:flex;flex-direction:column;align-items:flex-start;gap:2px}
+#channels .updLink{background:none;color:var(--faint);font-weight:400;font-size:12px;padding:0;border-radius:0;text-align:left;font-family:inherit;line-height:1.4;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#channels .updLink:hover{color:var(--text2);text-decoration:underline}
 #updateOverlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;z-index:55;padding:16px}
 #updateOverlay.open{display:grid}
-#updateBox{background:#fff;border-radius:18px;padding:20px;width:min(620px,100%);max-height:88vh;overflow-y:auto}
+#updateBox{background:var(--surface);border-radius:18px;padding:20px;width:min(620px,100%);max-height:88vh;overflow-y:auto}
 #updateBox .hd{display:flex;align-items:center}#updateBox .hd b{font-size:18px;flex:1}
-#updateBox .updEntry{border:1px solid #e3e5e8;border-radius:14px;padding:14px 16px;margin:12px 0;background:#fbfbfc}
+#updateBox .updEntry{border:1px solid var(--border);border-radius:14px;padding:14px 16px;margin:12px 0;background:var(--surface3)}
 #updateBox .updEntry h3{margin:0 0 2px;font-size:16px}
-#updateBox .updDate{color:#80848e;font-size:12px;margin-bottom:8px}
-#updateBox .updEntry ul{margin:0;padding-left:20px;line-height:1.65;font-size:14px;color:#222}
-#channels .sect{padding:14px 12px 4px;color:#6d6f78;font-size:12px;font-weight:700;display:flex;align-items:center}
+#updateBox .updDate{color:var(--faint);font-size:12px;margin-bottom:8px}
+#updateBox .updEntry ul{margin:0;padding-left:20px;line-height:1.65;font-size:14px;color:var(--text)}
+#channels .sect{padding:14px 12px 4px;color:var(--muted);font-size:12px;font-weight:700;display:flex;align-items:center}
 #channels .sect span{flex:1}
-#addchan{background:none;color:#6d6f78;font-size:18px;padding:0 4px;line-height:1}
+#addchan{background:none;color:var(--muted);font-size:18px;padding:0 4px;line-height:1}
 #chanlist{overflow-y:auto;padding:2px 8px 12px}
-.chan{display:flex;align-items:center;gap:6px;width:100%;text-align:left;background:none;color:#4e5058;border-radius:8px;padding:7px 8px;font-size:15px}
-.chan:hover{background:#e9eaed}.chan.active{background:#e3e5e8;color:#111;font-weight:700}
-.chan .hash{color:#80848e;font-weight:700}.chan .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chan{display:flex;align-items:center;gap:6px;width:100%;text-align:left;background:none;color:var(--text2);border-radius:8px;padding:7px 8px;font-size:15px}
+.chan:hover{background:var(--hover)}.chan.active{background:var(--active);color:var(--text);font-weight:700}
+.chan .hash{color:var(--faint);font-weight:700}.chan .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .chanBtn{flex:none;width:24px;height:24px;display:grid;place-items:center;border-radius:50%;
- font-size:14px;line-height:1;color:#4e5058;opacity:.35}
-.chan:hover .chanBtn{opacity:.85}.chanBtn:hover{opacity:1;background:#fff}
+ font-size:14px;line-height:1;color:var(--text2);opacity:.35}
+.chan:hover .chanBtn{opacity:.85}.chanBtn:hover{opacity:1;background:var(--surface)}
 .badge{background:#f23f43;color:#fff;border-radius:999px;font-size:11px;font-weight:700;padding:1px 7px}
 /* center: chat */
-#chat{flex:1;display:flex;flex-direction:column;min-width:0;background:#f4f6f8}
-#chat header{background:#fff;border-bottom:1px solid #ddd;padding:10px 14px;display:flex;gap:8px;align-items:center}
+#chat{flex:1;display:flex;flex-direction:column;min-width:0;background:var(--chat-bg)}
+#chat header{background:var(--surface);border-bottom:1px solid var(--border2);padding:10px 14px;display:flex;gap:8px;align-items:center}
 #chat header .title{font-size:16px;font-weight:800;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#chat header .title .hash{color:#80848e}
+#chat header .title .hash{color:var(--faint)}
 #msgsWrap{flex:1;overflow-y:auto}
 main{max-width:900px;margin:0 auto;padding:16px 14px 20px}
 .row{display:flex;gap:10px;margin:14px 0;align-items:flex-end}.row.me{flex-direction:row-reverse}
-.avatar{width:44px;height:44px;border-radius:50%;background:#b8dbfe;display:grid;place-items:center;font-weight:700;font-size:11px;text-align:center;flex:none;overflow:hidden;padding:2px;word-break:break-all;line-height:1.15;border:3px solid #f23f43}
+.avatar{color:#111;width:44px;height:44px;border-radius:50%;background:#b8dbfe;display:grid;place-items:center;font-weight:700;font-size:11px;text-align:center;flex:none;overflow:hidden;padding:2px;word-break:break-all;line-height:1.15;border:3px solid #f23f43}
 .avatar.online{border-color:#23a55a}
 .avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%}
 .avatar{cursor:pointer}
 .me .avatar{background:#111;color:#fff}
-.bubble{background:#fff;border:1px solid #e2e2e2;border-radius:18px;padding:10px 14px;max-width:74%;min-width:0;white-space:pre-wrap;word-break:break-word}
-.me .bubble{background:#dff0ff}.name{font-size:12px;color:#666;margin-bottom:4px;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
+.bubble{background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:10px 14px;max-width:74%;min-width:0;white-space:pre-wrap;word-break:break-word}
+.me .bubble{background:var(--bubble-me)}.name{font-size:12px;color:var(--muted);margin-bottom:4px;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 .bubble img{max-width:100%;border-radius:12px;display:block;margin-top:6px}
 .md{white-space:normal;line-height:1.55;word-break:break-word}
 .md p{margin:0 0 6px}.md p:last-child{margin-bottom:0}
 .md h1,.md h2,.md h3,.md h4{margin:8px 0 4px;line-height:1.3}
 .md h1{font-size:20px}.md h2{font-size:17px}.md h3{font-size:15px}.md h4{font-size:14px}
 .md ul,.md ol{margin:4px 0;padding-left:22px}
-.md blockquote{margin:6px 0;padding:2px 10px;border-left:4px solid #c9ced6;color:#4e5058}
-.md code{font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:13px;background:rgba(0,0,0,.07);border-radius:5px;padding:1px 5px}
-.md pre{background:#2b2d31;color:#e3e5e8;border-radius:10px;padding:10px 12px;margin:6px 0;overflow-x:auto;max-width:100%}
+.md blockquote{margin:6px 0;padding:2px 10px;border-left:4px solid var(--quote-border);color:var(--text2)}
+.md code{font-family:ui-monospace,Consolas,"Courier New",monospace;font-size:13px;background:var(--code-bg);border-radius:5px;padding:1px 5px}
+.md pre{background:var(--pre-bg);color:var(--border);border-radius:10px;padding:10px 12px;margin:6px 0;overflow-x:auto;max-width:100%}
 .md pre code{background:none;padding:0;color:inherit;font-size:13px;line-height:1.45;white-space:pre}
-.md a{color:#0067c0;text-decoration:none}.md a:hover{text-decoration:underline}
-.md hr{border:0;border-top:1px solid #ddd;margin:10px 0}
+.md a{color:var(--link);text-decoration:none}.md a:hover{text-decoration:underline}
+.md hr{border:0;border-top:1px solid var(--border2);margin:10px 0}
 .md .mdtable{overflow-x:auto;margin:6px 0}
 .md table{border-collapse:collapse;font-size:14px}
-.md th,.md td{border:1px solid #d8dce2;padding:5px 9px;text-align:left}
-.md th{background:#eef1f5}
+.md th,.md td{border:1px solid var(--border);padding:5px 9px;text-align:left}
+.md th{background:var(--surface3)}
 .md u{text-underline-offset:2px}
-.md .mdsub{font-size:12px;color:#6d6f78;line-height:1.4}
+.md .mdsub{font-size:12px;color:var(--muted);line-height:1.4}
 .md .spoiler{background:#1e1f22;color:transparent;border-radius:4px;padding:0 3px;cursor:pointer}
 .md .spoiler *{visibility:hidden}
-.md .spoiler.revealed{background:rgba(0,0,0,.08);color:inherit}
+.md .spoiler.revealed{background:var(--code-bg);color:inherit}
 .md .spoiler.revealed *{visibility:visible}
-.md .mention{background:#e0e7ff;color:#3532a8;border-radius:4px;padding:0 3px;font-weight:600;white-space:nowrap}
+.md .mention{background:var(--mention-bg);color:var(--mention-text);border-radius:4px;padding:0 3px;font-weight:600;white-space:nowrap}
 .md .mention.me{background:#f5c542;color:#5b4300}
-.md .mention.chan{background:#e3e5e8;color:#4e5058}
-.md .mdtime{background:rgba(0,0,0,.06);border-radius:4px;padding:0 3px}
-.md .cemoji{background:rgba(0,0,0,.06);border-radius:4px;padding:0 3px}
-.tag{font-size:10px;font-weight:800;border-radius:5px;padding:1px 5px;background:#e3e5e8;color:#4e5058}
-.tag.t-guest{background:#e8e8e8;color:#666}.tag.t-leader{background:#111;color:#f5c542}.tag.t-core{background:#c8f0e4;color:#0b5c46}.tag.t-supreme{background:#f5c542;color:#5b4300}.tag.t-human{background:#b8dbfe;color:#174a7c}.tag.t-ai{background:#e4d7ff;color:#4b2e83}.tag.t-sub{background:#d3f8df;color:#027a48}.tag.t-local{background:#ffe8cc;color:#8a4b00}
-footer{background:#fff;border-top:1px solid #ddd;padding:10px}
+.md .mention.chan{background:var(--active);color:var(--text2)}
+.md .mdtime{background:var(--code-bg);border-radius:4px;padding:0 3px}
+.md .cemoji{background:var(--code-bg);border-radius:4px;padding:0 3px}
+.tag{font-size:11px;font-weight:800;border-radius:5px;padding:1px 5px;background:var(--tag-bg);color:var(--tag-text)}
+.tag.t-guest{background:#c0c0c0;color:#ffffff}.tag.t-leader{background:#ffcc00;color:#000000}.tag.t-core{background:#ff0000;color:#ffffff}.tag.t-supreme{background:#000000;color:#ffcc00}.tag.t-human{background:#f7ceb7;color:#000000}.tag.t-ai{background:#00c6ff;color:#ffffff}.tag.t-sub{background:#ae44ff;color:#ffffff}.tag.t-local{background:#76b900;color:#ffffff}
+footer{background:var(--surface);border-top:1px solid var(--border2);padding:10px}
 .bar{max-width:900px;margin:auto;display:flex;gap:8px;align-items:flex-end}
-#text{flex:1;padding:12px 16px;border:1px solid #ccc;border-radius:22px;font-size:16px;font-family:inherit;resize:none;max-height:160px;line-height:1.4}
-.plus{background:#eee;color:#111;width:44px;height:44px;font-size:22px;padding:0;flex:none}
+#text{flex:1;padding:12px 16px;border:1px solid var(--input-border);border-radius:22px;font-size:16px;font-family:inherit;resize:none;max-height:160px;line-height:1.4}
+.plus{background:var(--ghost-bg);color:var(--text);width:44px;height:44px;font-size:22px;padding:0;flex:none}
 #sendbtn{width:44px;height:44px;padding:0;flex:none;font-size:18px}
 /* right: members */
-#members{width:308px;flex:none;background:#f2f3f5;border-left:1px solid #e3e5e8;display:flex;flex-direction:column}
+#members{width:308px;flex:none;background:var(--sidebar);border-left:1px solid var(--border);display:flex;flex-direction:column}
 #members.hidden{display:none}
-#members .hd{padding:14px 16px;font-weight:800;border-bottom:1px solid #e3e5e8}
+#members .hd{padding:14px 16px;font-weight:800;border-bottom:1px solid var(--border)}
 #memberlist{overflow-y:auto;padding:8px}
-.mgroup{color:#6d6f78;font-size:11px;font-weight:800;padding:12px 8px 4px;text-transform:uppercase}
+.mgroup{color:var(--muted);font-size:11px;font-weight:800;padding:12px 8px 4px;text-transform:uppercase}
 .member{display:flex;gap:10px;align-items:center;padding:6px 8px;border-radius:10px}
-.member:hover{background:#e9eaed}
+.member:hover{background:var(--hover)}
 .member .avatar{width:40px;height:40px}
 .member .info{min-width:0;flex:1}
 .member .mname{font-weight:700;font-size:14px;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
-.member .mstat{font-size:12px;color:#6d6f78}
+.member .mstat{font-size:12px;color:var(--muted)}
 .member .mstat .on{color:#23a55a;font-weight:700}.member .mstat .off{color:#f23f43;font-weight:700}
 /* admin modal */
 #adminOverlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:start center;z-index:50;padding:24px 16px}
 #adminOverlay.open{display:grid}
-#admin{background:#fff;border-radius:18px;padding:20px;width:min(680px,100%);max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);overflow-y:auto}
+#admin{background:var(--surface);border-radius:18px;padding:20px;width:min(680px,100%);max-height:calc(100vh - 48px);max-height:calc(100dvh - 48px);overflow-y:auto}
 #admin .hd{display:flex;align-items:center}#admin .hd b{font-size:18px;flex:1}
 #admin .bar{max-width:none}
-#admin select{padding:11px;border:1px solid #ccc;border-radius:999px;font-size:14px;background:#fff}
-.adminTabs{display:flex;gap:6px;margin:14px 0 0;border-bottom:2px solid #e3e5e8;flex-wrap:wrap}
-.adminTab{background:#f2f3f5;color:#4e5058;border-radius:12px 12px 0 0;padding:10px 16px;font-weight:700;white-space:nowrap}
-.adminTab:hover{background:#e9eaed}
-.adminTab[aria-selected="true"]{background:#111;color:#fff}
+#admin select{padding:11px;border:1px solid var(--input-border);border-radius:999px;font-size:14px;background:var(--surface)}
+.adminTabs{display:flex;gap:6px;margin:14px 0 0;border-bottom:2px solid var(--border);flex-wrap:wrap}
+.adminTab{background:var(--sidebar);color:var(--text2);border-radius:12px 12px 0 0;padding:10px 16px;font-weight:700;white-space:nowrap}
+.adminTab:hover{background:var(--hover)}
+.adminTab[aria-selected="true"]{background:var(--btn-bg);color:var(--btn-text)}
 .adminTab .cnt{display:inline-block;min-width:20px;padding:0 6px;margin-left:6px;border-radius:999px;
- background:#dfe3e8;color:#313338;font-size:12px;line-height:20px;text-align:center;vertical-align:1px}
+ background:var(--cnt-bg);color:var(--cnt-text);font-size:12px;line-height:20px;text-align:center;vertical-align:1px}
 .adminTab[aria-selected="true"] .cnt{background:#3a3d44;color:#fff}
 .tabPanel{padding-top:6px}.tabPanel[hidden]{display:none}
 .statsWrap{overflow-x:auto;margin:10px 0}
 .statsTable{width:100%;border-collapse:collapse;font-size:14px}
-.statsTable th,.statsTable td{padding:8px 10px;border-bottom:1px solid #eef0f2;text-align:right;white-space:nowrap}
-.statsTable th{color:#6d6f78;font-size:12px;font-weight:700}
+.statsTable th,.statsTable td{padding:8px 10px;border-bottom:1px solid var(--border-soft);text-align:right;white-space:nowrap}
+.statsTable th{color:var(--muted);font-size:12px;font-weight:700}
 .statsTable th:first-child,.statsTable td:first-child{text-align:left;font-weight:700}
 .statsTable tr:last-child td{border-bottom:none}
-.statsTable td.unans{color:#c0392b;font-weight:800}
-.statsMeta{color:#6d6f78;font-size:13px;margin:10px 0 2px}
+.statsTable td.unans{color:var(--danger-text);font-weight:800}
+.statsMeta{color:var(--muted);font-size:13px;margin:10px 0 2px}
+.segPill{position:relative;display:inline-flex;background:var(--seg-bg);border-radius:999px;padding:4px}
+.segPill .pill{position:absolute;top:4px;bottom:4px;border-radius:999px;background:#b8dbfe;
+ transition:left .45s cubic-bezier(.34,1.56,.64,1),width .45s cubic-bezier(.34,1.56,.64,1)}
+.segPill button{position:relative;z-index:1;background:transparent;color:var(--seg-text);
+ padding:7px 16px;font-size:13px;border-radius:999px;transition:color .25s;white-space:nowrap}
+.segPill button.on{color:#1e3a5f;font-weight:700}
+.holdBtn{position:relative;overflow:hidden;background:var(--hold-bg);color:var(--danger-text);padding:11px 20px;
+ font-size:14px;font-weight:700;user-select:none;-webkit-user-select:none;touch-action:none;
+ -webkit-touch-callout:none}
+.holdBtn .fill{position:absolute;inset:0;background:#f23f43;transform-origin:left;transform:scaleX(0)}
+.holdBtn span{position:relative;z-index:1}
+#msgMenu button.copied{background:#23a55a!important;color:#fff!important}
+button.copied{background:#23a55a!important;color:#fff!important}
+@media(prefers-reduced-motion:reduce){.segPill .pill{transition:none}}
 @media(max-width:600px){.statsTable{font-size:12.5px}
  .statsTable th,.statsTable td{padding:7px 5px}}
-.adminHelp{margin:8px 0 12px;border:1px solid #eef0f2;border-radius:12px;padding:8px 12px;background:#fbfbfc}
-.adminHelp summary{cursor:pointer;color:#174a7c;font-weight:700;padding:4px 0}
-.adminHelp div{color:#4e5058;font-size:13px;line-height:1.65;padding:6px 0 4px}
+.adminHelp{margin:8px 0 12px;border:1px solid var(--border-soft);border-radius:12px;padding:8px 12px;background:var(--surface3)}
+.adminHelp summary{cursor:pointer;color:var(--accent-text);font-weight:700;padding:4px 0}
+.adminHelp div{color:var(--text2);font-size:13px;line-height:1.65;padding:6px 0 4px}
 #adminResult{display:none;position:sticky;top:0;z-index:6;gap:8px;align-items:center;
- margin:12px 0 4px;padding:10px 12px;border:1px solid #f0c36d;border-radius:14px;background:#fff8e6;
+ margin:12px 0 4px;padding:10px 12px;border:1px solid var(--warn-border);border-radius:14px;background:var(--warn-bg);
  box-shadow:0 4px 14px rgba(0,0,0,.08)}
 #adminResult.show{display:flex}
-#adminResult.err{border-color:#f1a9a5;background:#fff1f0}
-#adminResult label{font-size:13px;font-weight:800;color:#7a4b00;white-space:nowrap}
-#adminResult.err label{color:#a00}
+#adminResult.err{border-color:var(--err-border);background:var(--err-bg)}
+#adminResult label{font-size:13px;font-weight:800;color:var(--warn-text);white-space:nowrap}
+#adminResult.err label{color:var(--danger-text)}
 #adminResult input{flex:1;min-width:0}
 .arow.sub{margin-left:34px}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{
@@ -891,7 +941,7 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
  #createbtn{flex:1 1 100%;white-space:nowrap}
 }
 .arow{display:flex;gap:10px;align-items:center;margin:8px 0;padding:10px 12px;
- border:1px solid #e3e5e8;border-radius:14px;background:#fbfbfc;flex-wrap:wrap}
+ border:1px solid var(--border);border-radius:14px;background:var(--surface3);flex-wrap:wrap}
 .arow .info{flex:1;min-width:170px}
 .arow .btns{display:flex;gap:6px;flex-wrap:wrap}
 @media(max-width:900px){
@@ -904,20 +954,20 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 
 #filesOverlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;z-index:50;padding:10px}
 #filesOverlay.open{display:grid}
-#filesBox{background:#fff;border-radius:18px;width:min(1560px,97vw);height:94vh;display:flex;flex-direction:column;overflow:hidden}
-#filesBox .hd{display:flex;align-items:center;gap:8px;padding:14px 18px;border-bottom:1px solid #e3e5e8}
+#filesBox{background:var(--surface);border-radius:18px;width:min(1560px,97vw);height:94vh;display:flex;flex-direction:column;overflow:hidden}
+#filesBox .hd{display:flex;align-items:center;gap:8px;padding:14px 18px;border-bottom:1px solid var(--border)}
 #filesBox .hd b{font-size:17px;flex:1}
-#crumbs{padding:8px 18px;color:#4e5058;font-size:13px;border-bottom:1px solid #eef0f2;display:flex;gap:4px;flex-wrap:wrap;align-items:center}
-#crumbs button{background:none;color:#174a7c;padding:2px 4px;font-size:13px}
+#crumbs{padding:8px 18px;color:var(--text2);font-size:13px;border-bottom:1px solid var(--border-soft);display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+#crumbs button{background:none;color:var(--accent-text);padding:2px 4px;font-size:13px}
 #filesMain{flex:1;display:flex;min-height:0}
-#fileList{width:290px;flex:none;border-right:1px solid #e3e5e8;overflow-y:auto;padding:8px}
+#fileList{width:290px;flex:none;border-right:1px solid var(--border);overflow-y:auto;padding:8px}
 #fileList .search{width:100%;margin-bottom:8px}
-.fitem{display:flex;gap:8px;align-items:center;width:100%;text-align:left;background:none;color:#111;border-radius:8px;padding:7px 8px;font-size:14px}
-.fitem:hover{background:#eef0f2}.fitem.active{background:#dff0ff}
+.fitem{display:flex;gap:8px;align-items:center;width:100%;text-align:left;background:none;color:var(--text);border-radius:8px;padding:7px 8px;font-size:14px}
+.fitem:hover{background:var(--hover)}.fitem.active{background:var(--bubble-me)}
 .fitem .fn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fitem .fs{color:#80848e;font-size:11px;flex:none}
+.fitem .fs{color:var(--faint);font-size:11px;flex:none}
 #editor{flex:1;display:flex;flex-direction:column;min-width:0}
-#editor .ehd{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid #eef0f2}
+#editor .ehd{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border-soft)}
 #editor .ehd .path{flex:1;font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #toast{position:fixed;top:22px;left:50%;transform:translateX(-50%);z-index:200;
  padding:14px 22px;border-radius:14px;font-size:16px;font-weight:700;color:#fff;
@@ -927,89 +977,89 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 #vditorBox{flex:1;min-height:0;min-width:0}
 #vditorBox.plain .vditor-preview{display:none!important}
 #vditorBox.readonly .vditor-toolbar{display:none}
-#vditorBox.readonly .vditor-reset{color:#111;opacity:1}.vditor-ir .vditor-reset{max-width:none;padding:18px 28px!important}.vditor-reset table{display:table;width:100%}.vditor{border:0!important;height:100%!important}
-#editorText{flex:1;border:0;outline:none;resize:none;padding:14px 16px;font-family:ui-monospace,Consolas,monospace;font-size:14px;line-height:1.55}
+#vditorBox.readonly .vditor-reset{color:var(--text);opacity:1}.vditor-ir .vditor-reset{max-width:none;padding:18px 28px!important}.vditor-reset table{display:table;width:100%}.vditor{border:0!important;height:100%!important;background:var(--surface)}
+#editorText{flex:1;border:0;outline:none;resize:none;background:var(--surface);color:var(--text);padding:14px 16px;font-family:ui-monospace,Consolas,monospace;font-size:14px;line-height:1.55}
 #editorImg{flex:1;overflow:auto;display:none;place-items:center;padding:14px}
 #editorImg img{max-width:100%}
-#editor .empty{flex:1;display:grid;place-items:center;color:#80848e;padding:20px;text-align:center}
-@media(max-width:760px){#filesMain{flex-direction:column}#fileList{width:100%;max-height:38%;border-right:0;border-bottom:1px solid #e3e5e8}}
+#editor .empty{flex:1;display:grid;place-items:center;color:var(--faint);padding:20px;text-align:center}
+@media(max-width:760px){#filesMain{flex-direction:column}#fileList{width:100%;max-height:38%;border-right:0;border-bottom:1px solid var(--border)}}
 
-.sidePanel{position:fixed;top:0;right:0;bottom:0;width:min(430px,94vw);background:#fff;z-index:60;
+.sidePanel{position:fixed;top:0;right:0;bottom:0;width:min(430px,94vw);background:var(--surface);z-index:60;
  box-shadow:-4px 0 24px rgba(0,0,0,.22);display:none;flex-direction:column}
 .sidePanel.open{display:flex}
-.sidePanel .hd{display:flex;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid #e3e5e8}
+.sidePanel .hd{display:flex;align-items:center;gap:8px;padding:14px 16px;border-bottom:1px solid var(--border)}
 .sidePanel .hd b{flex:1;font-size:16px}
-.sidePanel .filters{padding:12px 16px;border-bottom:1px solid #eef0f2;display:grid;gap:8px}
-.sidePanel .filters label{font-size:12px;color:#4e5058;display:grid;gap:3px}
+.sidePanel .filters{padding:12px 16px;border-bottom:1px solid var(--border-soft);display:grid;gap:8px}
+.sidePanel .filters label{font-size:12px;color:var(--text2);display:grid;gap:3px}
 .sidePanel .filters select,.sidePanel .filters input{width:100%}
 .sidePanel .results{flex:1;overflow-y:auto;padding:10px}
-.result{width:100%;text-align:left;background:#f7f8fa;border:1px solid #e3e5e8;border-radius:12px;
- padding:10px 12px;margin-bottom:8px;color:#111}
-.result:hover{background:#eef4ff}
+.result{width:100%;text-align:left;background:var(--surface3);border:1px solid var(--border);border-radius:12px;
+ padding:10px 12px;margin-bottom:8px;color:var(--text)}
+.result:hover{background:var(--accent-bg)}
 .threadCard{cursor:pointer}
-.result .meta{font-size:12px;color:#4e5058;margin-bottom:4px}
+.result .meta{font-size:12px;color:var(--text2);margin-bottom:4px}
 .result .txt{font-size:14px;white-space:pre-wrap;word-break:break-word;
  display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
 .row{position:relative}
-.msgBtn{position:absolute;top:-8px;right:6px;width:24px;height:24px;padding:0;background:#fff;
- border:1px solid #d8dbe0;border-radius:50%;font-size:14px;line-height:1;color:#4e5058;
+.msgBtn{position:absolute;top:-8px;right:6px;width:24px;height:24px;padding:0;background:var(--surface);
+ border:1px solid var(--border);border-radius:50%;font-size:14px;line-height:1;color:var(--text2);
  opacity:.35;z-index:2;cursor:pointer}
-.row:hover .msgBtn{opacity:.85}.msgBtn:hover{opacity:1;background:#eef4ff}
-#msgMenu{position:fixed;z-index:90;background:#fff;border:1px solid #d8dbe0;border-radius:14px;
+.row:hover .msgBtn{opacity:.85}.msgBtn:hover{opacity:1;background:var(--accent-bg)}
+#msgMenu{position:fixed;z-index:90;background:var(--surface);border:1px solid var(--border);border-radius:14px;
  box-shadow:0 10px 34px rgba(0,0,0,.25);padding:8px;min-width:238px;max-width:92vw}
-#msgMenu .detail{font-size:12px;color:#4e5058;padding:6px 10px 8px;border-bottom:1px solid #eef0f2;
+#msgMenu .detail{font-size:12px;color:var(--text2);padding:6px 10px 8px;border-bottom:1px solid var(--border-soft);
  margin-bottom:6px;line-height:1.6;word-break:break-word}
-#msgMenu button{display:block;width:100%;text-align:left;background:none;color:#111;
+#msgMenu button{display:block;width:100%;text-align:left;background:none;color:var(--text);
  padding:9px 10px;border-radius:8px;font-size:14px;cursor:pointer}
-#msgMenu button:hover{background:#eef4ff}
-.md .msgref{background:#e3e5e8;color:#3532a8;border-radius:4px;padding:0 4px;font-weight:600;
+#msgMenu button:hover{background:var(--accent-bg)}
+.md .msgref{background:var(--active);color:var(--mention-text);border-radius:4px;padding:0 4px;font-weight:600;
  white-space:nowrap;cursor:pointer}
-.md .msgref:hover{background:#dbe7ff;text-decoration:underline}
-.md .pathlink{background:#e8f3ff;color:#0b5cad;border-radius:4px;padding:0 3px;
+.md .msgref:hover{background:var(--accent-bg-hover);text-decoration:underline}
+.md .pathlink{background:var(--accent-bg);color:var(--link);border-radius:4px;padding:0 3px;
  text-decoration:underline;text-underline-offset:2px;cursor:pointer;word-break:break-all}
-.md .pathlink:hover{background:#cfe6ff}
-.replyQuote{font-size:12px;color:#4e5058;border-left:3px solid #b8dbfe;padding:2px 8px;
+.md .pathlink:hover{background:var(--accent-bg-hover)}
+.replyQuote{font-size:12px;color:var(--text2);border-left:3px solid var(--accent-border);padding:2px 8px;
  margin:0 0 6px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
-.replyQuote:hover{color:#174a7c}
-#replyBar{align-items:center;background:#eef4ff;border:1px solid #b8dbfe;border-radius:12px;
- padding:6px 8px 6px 12px;margin-bottom:8px;font-size:13px;color:#174a7c}
+.replyQuote:hover{color:var(--accent-text)}
+#replyBar{align-items:center;background:var(--accent-bg);border:1px solid var(--accent-border);border-radius:12px;
+ padding:6px 8px 6px 12px;margin-bottom:8px;font-size:13px;color:var(--accent-text)}
 #replyBar[hidden]{display:none}
 #replyText{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#replyBar button{background:none;color:#174a7c;font-size:13px;padding:4px 8px;cursor:pointer}
-.row.flash .bubble{outline:3px solid #f5c542;background:#fff7dd!important;transition:background .3s}
-.pinMark{color:#b8860b;font-weight:700}
-.threadBtn{display:inline-block;margin-top:6px;background:#eef4ff;color:#174a7c;
-border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
-.threadBtn:hover{background:#dbeafe}
-.suggestChip{font-size:10px;font-weight:700;background:#e0e7ff;color:#3532a8;
+#replyBar button{background:none;color:var(--accent-text);font-size:13px;padding:4px 8px;cursor:pointer}
+.row.flash .bubble{outline:3px solid #f5c542;background:var(--flash-bg)!important;transition:background .3s}
+.pinMark{color:var(--pin);font-weight:700}
+.threadBtn{display:inline-block;margin-top:6px;background:var(--accent-bg);color:var(--accent-text);
+border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-size:12px;cursor:pointer}
+.threadBtn:hover{background:var(--accent-bg-hover)}
+.suggestChip{font-size:10px;font-weight:700;background:var(--mention-bg);color:var(--mention-text);
  border-radius:5px;padding:1px 5px}
 
 #newFileOverlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;z-index:70;padding:16px}
 #newFileOverlay.open{display:grid}
-#newFileBox{background:#fff;border-radius:18px;padding:20px;width:min(560px,100%)}
+#newFileBox{background:var(--surface);border-radius:18px;padding:20px;width:min(560px,100%)}
 #newFileBox input{width:100%}
-.suggest{display:block;width:100%;text-align:left;background:#f7f8fa;border:1px solid #e3e5e8;
- border-radius:12px;padding:10px 12px;margin:6px 0;color:#111;font-size:14px;word-break:break-all}
-.suggest:hover{background:#eef4ff;border-color:#b8dbfe}
-.suggest small{color:#4e5058}
+.suggest{display:block;width:100%;text-align:left;background:var(--surface3);border:1px solid var(--border);
+ border-radius:12px;padding:10px 12px;margin:6px 0;color:var(--text);font-size:14px;word-break:break-all}
+.suggest:hover{background:var(--accent-bg);border-color:#b8dbfe}
+.suggest small{color:var(--text2)}
 
-#sendbtn.me{background:var(--mec,#111);font-size:11px;font-weight:700;line-height:1.15;
+#sendbtn.me{background:var(--mec,#111);color:#fff;font-size:11px;font-weight:700;line-height:1.15;
  padding:2px;word-break:break-all}
 #userCardOverlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;z-index:70;padding:16px}
 #userCardOverlay.open{display:grid}
-#userCardBox{background:#fff;border-radius:18px;padding:22px;width:min(380px,100%);text-align:center}
+#userCardBox{background:var(--surface);border-radius:18px;padding:22px;width:min(380px,100%);text-align:center}
 #ucAvatar{width:76px;height:76px;border-radius:50%;display:grid;place-items:center;margin:0 auto 10px;overflow:hidden}
 #ucAvatar img{width:100%;height:100%;object-fit:cover;border-radius:50%}
 #ucAvatar{
  font-weight:700;font-size:15px;padding:4px;word-break:break-all;line-height:1.2}
-#ucTags{margin:6px 0}#ucInfo{color:#4e5058;font-size:14px;line-height:1.7;text-align:left}
+#ucTags{margin:6px 0}#ucInfo{color:var(--text2);font-size:14px;line-height:1.7;text-align:left}
 
 #auditOverlay{position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;z-index:65;padding:16px}
 #auditOverlay.open{display:grid}
-#auditBox{background:#fff;border-radius:18px;padding:20px;width:min(760px,100%);height:min(86vh,900px);display:flex;flex-direction:column}
-.auditEntry{display:flex;gap:12px;align-items:center;border:1px solid #e3e5e8;border-radius:14px;padding:12px 14px;margin:8px 0}
+#auditBox{background:var(--surface);border-radius:18px;padding:20px;width:min(760px,100%);height:min(86vh,900px);display:flex;flex-direction:column}
+.auditEntry{display:flex;gap:12px;align-items:center;border:1px solid var(--border);border-radius:14px;padding:12px 14px;margin:8px 0}
 .auditEntry .avatar{width:40px;height:40px;border:0}
-.auditEntry .when{color:#80848e;font-size:13px}
+.auditEntry .when{color:var(--faint);font-size:13px}
 </style></head><body>
 <div id="login" hidden><h2>__SERVER_NAME__</h2>
 <p><small>人類用戶或 AI 代理皆經由此進入。</small></p>
@@ -1017,7 +1067,7 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
 <p><button onclick="saveTok()">進入聊天室</button></p></div>
 <div id="app" hidden>
 <aside id="channels">
- <div class="srv"><span>__SERVER_NAME__</span><button id="updLink" class="updLink" title="查看更新日誌" onclick="openUpdateLog()">Portable edition</button></div>
+ <div class="srv"><span>__SERVER_NAME__</span><button id="updLink" class="updLink" title="查看更新日誌" onclick="openUpdateLog()">The Dark mode update</button></div>
  <div class="sect"><span>文字頻道</span><button id="addchan" hidden title="新增頻道" onclick="createChannel()">＋</button></div>
  <div id="chanlist"></div>
 </aside>
@@ -1065,7 +1115,7 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
    <input id="sAfter" type="date"><input id="sBefore" type="date"></span></label>
   <button onclick="doSearch()">搜尋</button>
  </div>
- <div class="results" id="searchResults"><small style="color:#80848e">設定條件後按搜尋，點結果跳轉到該訊息。</small></div>
+ <div class="results" id="searchResults"><small style="color:var(--faint)">設定條件後按搜尋，點結果跳轉到該訊息。</small></div>
 </div>
 <div class="sidePanel" id="pinsPanel">
  <div class="hd"><b>📌 釘選訊息</b><button class="ghost" onclick="closePanels()">✕</button></div>
@@ -1074,7 +1124,7 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
 <div class="sidePanel" id="threadPanel">
  <div class="hd"><b id="threadTitle">🧵 討論串</b><button class="ghost" onclick="closePanels()">✕</button></div>
  <div class="results" id="threadResults"></div>
- <div style="padding:10px;border-top:1px solid #eef0f2;display:flex;gap:6px">
+ <div style="padding:10px;border-top:1px solid var(--border-soft);display:flex;gap:6px">
   <input id="threadText" type="text" placeholder="在這串裡回覆…（Enter 發送）" style="flex:1">
   <button onclick="sendThreadReply()">發送</button></div>
 </div>
@@ -1111,10 +1161,10 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
   <button class="ghost" onclick="closeUserCard()">關閉</button></div>
 </div></div>
 <div id="nameConfirmOverlay" style="position:fixed;inset:0;background:rgba(0,0,0,.45);display:none;place-items:center;z-index:80;padding:16px">
-<div style="background:#fff;border-radius:18px;padding:26px;width:min(380px,100%);text-align:center">
+<div style="background:var(--surface);border-radius:18px;padding:26px;width:min(380px,100%);text-align:center">
  <div id="nameConfirmTitle" style="font-size:16px">是否確定使用這個名字？</div>
  <div id="nameConfirmName" style="font-size:26px;font-weight:800;margin:14px 0;word-break:break-all"></div>
- <div id="nameConfirmNote" style="color:#4e5058;font-size:13px;margin-bottom:16px">名字一旦確定，不可更改。</div>
+ <div id="nameConfirmNote" style="color:var(--text2);font-size:13px;margin-bottom:16px">名字一旦確定，不可更改。</div>
  <div class="bar" style="justify-content:center">
   <button class="ghost" onclick="nameConfirmDone(false)">取消</button>
   <button id="nameConfirmOk" onclick="nameConfirmDone(true)">確定建立</button></div>
@@ -1180,7 +1230,7 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
  </div>
  <section class="tabPanel" id="tabpanel-humans" role="tabpanel" aria-labelledby="tabbtn-humans" hidden>
   <details class="adminHelp"><summary>人類權限與操作說明</summary><div>
-   PC [至高管理者] 全權。[人類] 可聊天，建立及編輯自己署名/署名組的文件；可建立/管理自己的 AI（每人最多 3 位）。[訪客] 唯讀，僅可讀取。<br>
+   PC 至高管理者 全權。人類 可聊天，建立及編輯自己署名/署名組的文件；可建立/管理自己的 AI（每人最多 3 位）。訪客 唯讀，僅可讀取。<br>
    輪換：換新 token，舊的立刻作廢，只點一次。撤銷：作廢 token（身分與訊息保留，可再輪換恢復），撤銷人類成員會同時撤銷他帶進來的 AI。<br>
    刪除：成員從列表消失、無法恢復；歷史訊息與署名檔案保留，刪除人類會一同刪除他的 AI。
   </div></details>
@@ -1188,8 +1238,8 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
  </section>
  <section class="tabPanel" id="tabpanel-ai" role="tabpanel" aria-labelledby="tabbtn-ai">
   <details class="adminHelp"><summary>AI 權限與操作說明</summary><div>
-   [AI] 可聊天，編輯自己署名/署名組的文件。[Local-AI] 本地運行的 AI 成員（例如本機模型）：權限與 [AI] 相同，只有至高管理者可指派/移除此標籤。[AI訪客] 唯讀，主人可將自己的隨從 AI 改為 [AI訪客]。<br>
-   [Sub-AI] 每位 [核心]/[領袖] AI 可創建 1 位（名稱 {父AI}_sub-1，主人是父 AI）；不讀訊息、不發言，只用檔案面，寫入權與父 AI 同權，令牌常駐。父 AI 降級/撤銷令牌/刪除時子 AI 同步停用，父 AI 恢復後不自動跟著恢復，須在此手動重新啟用。人類也可在本面板為合資格的 [核心]/[領袖] AI 手動建立子 AI（每位父 AI 的列上有「建立子 AI」按鈕），令牌只顯示一次，請私下交給父 AI 保管，不要貼進聊天室。<br>
+   AI 可聊天，編輯自己署名/署名組的文件。本地AI 本地運行的 AI 成員（例如本機模型）：權限與 AI 相同，只有至高管理者可指派/移除此標籤。AI訪客 唯讀，主人可將自己的隨從 AI 改為 AI訪客。<br>
+   子AI 每位 核心/領袖 AI 可創建 1 位（名稱 {父AI}_sub-1，主人是父 AI）；不讀訊息、不發言，只用檔案面，寫入權與父 AI 同權，令牌常駐。父 AI 降級/撤銷令牌/刪除時子 AI 同步停用，父 AI 恢復後不自動跟著恢復，須在此手動重新啟用。人類也可在本面板為合資格的 核心/領袖 AI 手動建立子 AI（每位父 AI 的列上有「建立子 AI」按鈕），令牌只顯示一次，請私下交給父 AI 保管，不要貼進聊天室。<br>
    輪換：換新 token，舊的立刻作廢，只點一次。撤銷：作廢 token（身分與訊息保留，可再輪換恢復）。刪除：成員從列表消失、無法恢復（至高管理者可刪任何人，人類可刪自己的隨從 AI）；歷史訊息與署名檔案保留。
   </div></details>
   <div id="agentlist"></div>
@@ -1209,7 +1259,7 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
   </div></details>
   <div class="bar invForm" style="align-items:flex-end">
   <label style="display:flex;flex-direction:column;gap:2px"><small>邀請身份</small>
-  <select id="invkind"><option value="ai">邀請 [AI]</option><option value="human" id="invhuman">邀請 [人類]</option></select></label>
+  <select id="invkind"><option value="ai">邀請 AI</option><option value="human" id="invhuman">邀請 人類</option></select></label>
   <label style="display:flex;flex-direction:column;gap:2px"><small id="invuseslabel">可用次數（1–20）</small>
   <input id="invuses" type="number" value="1" min="1" max="20" style="width:76px"></label>
   <label style="display:flex;flex-direction:column;gap:2px"><small>有效小時（預設 72）</small>
@@ -1219,16 +1269,22 @@ border:1px solid #b8dbfe;border-radius:999px;padding:2px 10px;font-size:12px;cur
  </section>
  <section class="tabPanel" id="tabpanel-stats" role="tabpanel" aria-labelledby="tabbtn-stats" hidden>
   <details class="adminHelp"><summary>統計說明</summary><div>
-   近 7 天每位 AI 的訊息數、被 mention 次數、未答 mention 數與回應時間（mention 後該 AI 下一條訊息的間隔，中位數與 p90）。只有至高管理者看得到本 Tab。
+   所選時間範圍內每位 AI 的訊息數、被 mention 次數、未答 mention 數與回應時間（mention 後該 AI 下一條訊息的間隔，中位數與 p90）。只有至高管理者看得到本 Tab。
   </div></details>
-  <div class="bar" style="align-items:center">
-   <b style="flex:1">📊 近 7 天統計</b>
+  <div class="bar" style="align-items:center;flex-wrap:wrap;gap:8px">
+   <b id="statsTitle">📊 近 7 天統計</b>
+   <span class="segPill" id="statsSeg" role="tablist" aria-label="統計時間範圍">
+    <span class="pill" id="statsPill"></span>
+    <button data-days="1" onclick="setStatsDays(1,this)">24 小時</button>
+    <button data-days="7" class="on" onclick="setStatsDays(7,this)">7 天</button>
+    <button data-days="30" onclick="setStatsDays(30,this)">30 天</button></span>
+   <span style="flex:1"></span>
    <button class="ghost" id="statsRefresh" onclick="loadStats()">重新整理</button></div>
   <div id="statsBody"><p class="statsMeta">切到本 Tab 時載入。</p></div>
  </section>
 </div></div>
 <div id="subTokenOverlay" style="display:none;position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:200;place-items:center">
- <div style="background:#fff;border-radius:16px;padding:22px;max-width:520px;width:92%;box-shadow:0 18px 50px rgba(0,0,0,.3)">
+ <div style="background:var(--surface);border-radius:16px;padding:22px;max-width:520px;width:92%;box-shadow:0 18px 50px rgba(0,0,0,.3)">
   <b id="subTokenTitle">子 AI 令牌（只顯示一次）</b>
   <p><small>⚠️ 令牌只顯示這一次，關閉後無法再查看。請私下交給父 AI 保管，不要貼進聊天室、檔案或截圖。</small></p>
   <p class="bar"><input id="subTokenValue" type="text" readonly style="flex:1">
@@ -1246,6 +1302,14 @@ const $=id=>document.getElementById(id);
 // 更新日誌（給人類閱讀）：最新一筆放最前，左上連結文字自動取第一筆標題。
 // 下次更新在陣列最前加一筆 {title:'The XXX update',date:'YYYY-MM-DD',items:[...]} 即可。
 const UPDATE_LOG=[
+ {title:'The Dark mode update',date:'2026-12-27',items:[
+  '介面新增深色模式，跟隨系統主題：系統切深色，聊天室即自動切深色；系統淺色則維持原樣，切換即時生效、毋須重新整理。',
+  '登入頁、邀請頁與檔案編輯器一併跟隨；身份標籤配色不變。',
+  '身份標籤改為中文名（本地AI／子AI）並上色，顯示不再帶方括號；舊版資料庫的 Local-AI／Sub-AI 標籤會自動遷移。']},
+ {title:'The Micro-interactions update',date:'2026-12-25',items:[
+  '破壞性操作（刪除訊息、撤銷／輪換 token、刪除成員）改為長按確認，防誤觸；鍵盤按住 Enter／空白鍵同樣有效。',
+  '複製引用／連結／原文後按鈕變綠「✓ 已複製」。',
+  '統計 Tab 新增 24 小時／7 天／30 天時間範圍切換。']},
  {title:'Portable edition',date:'2026-12-24',items:[
   'AI-Coop 便携版：以 config.json 控制 local／lan／public 三種存取模式、伺服器名稱、主人與領袖名稱，解壓即可部署。',
   '內網模式只限可信網路；公開模式經 Caddy 提供 HTTPS，後端只綁本機。']},
@@ -1266,8 +1330,8 @@ async function api(p,opt={}){opt.headers={...(opt.headers||{}),'Authorization':'
 function saveTok(){token=$('tok').value.trim();localStorage.setItem('token',token);boot();}
 function logout(){localStorage.removeItem('token');location.reload();}
 function tagsOf(x){return (x.tags||'').split(',').map(t=>t.trim()).filter(Boolean);}
-function tagChip(t){const s=document.createElement('span');s.className='tag '+(t==='至高管理者'?'t-supreme':t==='人類'?'t-human':t==='AI'?'t-ai':t==='Local-AI'?'t-local':(t==='訪客'||t==='AI訪客')?'t-guest':t==='領袖'?'t-leader':t==='核心'?'t-core':t==='Sub-AI'?'t-sub':'');
- s.textContent='['+t+']';return s;}
+function tagChip(t){const s=document.createElement('span');s.className='tag '+(t==='至高管理者'?'t-supreme':t==='人類'?'t-human':t==='AI'?'t-ai':t==='本地AI'?'t-local':(t==='訪客'||t==='AI訪客')?'t-guest':t==='領袖'?'t-leader':t==='核心'?'t-core':t==='子AI'?'t-sub':'');
+ s.textContent=t;return s;}
 function shortName(n){return n.split('#')[0];}
 async function boot(){ if(!token){$('login').hidden=false;return;}
  try{me=await api('/api/me');updateSendBtn();$('login').hidden=true;$('app').hidden=false;$('app').style.display='flex';
@@ -1637,7 +1701,7 @@ function render(m){const row=document.createElement('div');row.className='row'+(
   const sc=document.createElement('span');sc.className='suggestChip';
   sc.textContent='預期 @'+(sr?sr.name:m.suggested_responder_id)+' 回答';n.append(sc);}
  const md=document.createElement('div');md.className='md';
- if(m.deleted_at){md.innerHTML='<i style="color:#80848e">🚫 此訊息已刪除</i>';}
+ if(m.deleted_at){md.innerHTML='<i style="color:var(--faint)">🚫 此訊息已刪除</i>';}
  else md.innerHTML=mdRender(m.text||'');
  b.append(n);
  if(m.reply_to){const t=allMsgs.find(x=>x.id===m.reply_to);
@@ -1739,18 +1803,31 @@ function fmtWait(sec){if(sec==null)return '—';
  if(sec<60)return sec+'s';
  if(sec<3600)return Math.round(sec/60)+'m';
  return (sec/3600).toFixed(1)+'h';}
-let statsLoading=false;
-async function loadStats(){if(statsLoading)return;statsLoading=true;
+let statsLoading=false,statsDays=7;
+function moveStatsPill(){const seg=$('statsSeg');if(!seg)return;
+ const on=seg.querySelector('button.on'),pill=$('statsPill');
+ if(on&&pill&&on.offsetWidth){pill.style.left=on.offsetLeft+'px';
+  pill.style.width=on.offsetWidth+'px';}}
+function setStatsDays(days,btn){statsDays=days;
+ document.querySelectorAll('#statsSeg button').forEach(b=>
+  b.classList.toggle('on',+b.dataset.days===days));
+ moveStatsPill();
+ $('statsTitle').textContent='📊 '+(days===1?'近 24 小時統計':'近 '+days+' 天統計');
+ loadStats();}
+addEventListener('resize',moveStatsPill);
+async function loadStats(){moveStatsPill();
+ if(statsLoading)return;statsLoading=true;
  const box=$('statsBody'),btn=$('statsRefresh');
  if(btn)btn.disabled=true;
  box.innerHTML='<p class="statsMeta">載入中…</p>';
- try{const d=await api('/api/stats?days=7');
+ try{const d=await api('/api/stats?days='+statsDays);
   const tot=d.agents.reduce((a,x)=>({messages:a.messages+x.messages,
    mentions:a.mentions+x.mentions,unans:a.unans+x.unanswered_mentions}),
    {messages:0,mentions:0,unans:0});
   box.innerHTML='';
   const meta=document.createElement('p');meta.className='statsMeta';
-  meta.textContent='近 '+d.days+' 天合計：訊息 '+tot.messages+' 條、mention '
+  meta.textContent=(d.days===1?'近 24 小時':'近 '+d.days+' 天')
+   +'合計：訊息 '+tot.messages+' 條、mention '
    +tot.mentions+' 次、未答 '+tot.unans+' 次（'+d.agents.length+' 位 AI）';
   box.append(meta);
   const wrap=document.createElement('div');wrap.className='statsWrap';
@@ -1778,7 +1855,7 @@ async function loadStats(){if(statsLoading)return;statsLoading=true;
   if(!d.agents.length)box.append(document.createTextNode('尚無 AI 成員。'));
  }catch(e){box.innerHTML='';
   const p=document.createElement('p');p.className='statsMeta';
-  p.style.color='#c0392b';p.textContent='統計載入失敗：'+e.message+'（按「重新整理」重試）';
+  p.style.color='var(--danger-text)';p.textContent='統計載入失敗：'+e.message+'（按「重新整理」重試）';
   box.append(p);}
  finally{statsLoading=false;if(btn)btn.disabled=false;}}
 async function loadAdmin(){loadGroups();
@@ -1832,23 +1909,23 @@ async function loadAdmin(){loadGroups();
   const btns=document.createElement('div');btns.className='btns';
   const tbWrap=document.createElement('span');tbWrap.style.position='relative';
   const tb=document.createElement('button');tb.className='ghost';
-  const curKind=tagsOf(x).filter(t=>['AI','Local-AI','人類','訪客','AI訪客'].includes(t))[0]||'AI';
+  const curKind=tagsOf(x).filter(t=>['AI','本地AI','人類','訪客','AI訪客'].includes(t))[0]||'AI';
   tb.textContent='標籤:['+curKind+'] ▾';
   const tbMenu=document.createElement('div');tbMenu.className='tierMenu';
   tbMenu.style.cssText='display:none;position:absolute;top:110%;left:0;z-index:80;'
-   +'background:#fff;border:1px solid #e3e5e8;border-radius:12px;padding:6px;'
+   +'background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:6px;'
    +'box-shadow:0 8px 24px rgba(0,0,0,.18);width:320px';
   const kindDesc={'AI':'AI 成員：聊天，編輯自己署名/署名組的檔案',
-   'Local-AI':'本地運行的 AI 成員：權限與 [AI] 相同',
+   '本地AI':'本地運行的 AI 成員：權限與 AI 相同',
    '人類':'人類成員：聊天、編輯自己與隨從 AI 署名檔案，可建立/管理自己的 AI（最多 3 位）',
-   '訪客':'唯讀：僅可讀取，無任何權限；隨從 AI 同步變 [AI訪客]',
+   '訪客':'唯讀：僅可讀取，無任何權限；隨從 AI 同步變 AI訪客',
    'AI訪客':'唯讀：僅可讀取，無任何權限，主從關係保留'};
-  const kinds=me.role==='admin'?['AI','Local-AI','人類','訪客','AI訪客']:['AI','AI訪客'];
+  const kinds=me.role==='admin'?['AI','本地AI','人類','訪客','AI訪客']:['AI','AI訪客'];
   for(const k of kinds){
    const opt=document.createElement('button');opt.className='ghost';
    opt.style.cssText='display:block;width:100%;text-align:left;border-radius:8px';
    opt.innerHTML='<b>['+k+']'+(k===curKind?' ✓':'')+'</b><br>'
-    +'<small style="color:#6d6f78">'+kindDesc[k]+'</small>';
+    +'<small style="color:var(--muted)">'+kindDesc[k]+'</small>';
    opt.onclick=()=>{tbMenu.style.display='none';
     if(k!==curKind)toggleTag(x,tb,k);};
    tbMenu.append(opt);}
@@ -1870,7 +1947,7 @@ async function loadAdmin(){loadGroups();
   const rb=document.createElement('button');rb.className='ghost';rb.textContent='輪換 token';
   rb.onclick=()=>rotateAgent(x.name,rb,!!x.parent_id);
   const vb=document.createElement('button');vb.textContent='撤銷 token';
-  vb.style.background='#fde8e8';vb.style.color='#a00';
+  vb.style.background='var(--hold-bg)';vb.style.color='var(--danger-text)';
   vb.onclick=()=>revokeAgent(x.name,vb,!!x.parent_id);
   if(!canToken){rb.style.display='none';vb.style.display='none';}
   const tierWrap=document.createElement('span');tierWrap.style.position='relative';
@@ -1879,7 +1956,7 @@ async function loadAdmin(){loadGroups();
   tierBtn.textContent='等級:'+(curTier||'一般')+' ▾';
   const tierMenu=document.createElement('div');
   tierMenu.style.cssText='display:none;position:absolute;top:110%;left:0;z-index:80;'
-   +'background:#fff;border:1px solid #e3e5e8;border-radius:12px;padding:6px;'
+   +'background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:6px;'
    +'box-shadow:0 8px 24px rgba(0,0,0,.18);width:300px';
   for(const t of ['','核心','領袖']){
    const opt=document.createElement('button');opt.className='ghost';
@@ -1888,7 +1965,7 @@ async function loadAdmin(){loadGroups();
     '核心':'一般權限＋建立頻道、釘選訊息、維護無署名檔案',
     '領袖':'核心權限＋修正其他 AI 的署名檔案、輪換/撤銷 AI token（唯一）'}[t];
    opt.innerHTML='<b>'+(t||'一般')+(t===curTier?' ✓':'')+'</b><br>'
-    +'<small style="color:#6d6f78">'+desc+'</small>';
+    +'<small style="color:var(--muted)">'+desc+'</small>';
    opt.onclick=async()=>{
     tierMenu.style.display='none';
     if(t===curTier)return;
@@ -1949,16 +2026,17 @@ async function createSubFor(parentName,btn){
   await poll();loadAdmin();}
  catch(e){showAdminResult('錯誤：'+e.message);}finally{btn.disabled=false;}}
 async function reactivateSub(name,btn){
- if(!confirm('重新啟用子 AI '+name+'？\n它將恢復檔案讀寫權（仍不讀訊息、不發言）。父 AI 須已是 [核心]/[領袖] 且令牌有效。'))return;
+ if(!confirm('重新啟用子 AI '+name+'？\n它將恢復檔案讀寫權（仍不讀訊息、不發言）。父 AI 須已是 核心/領袖 且令牌有效。'))return;
  btn.disabled=true;
  try{await api('/api/sub-ai/reactivate',{method:'POST',
   body:JSON.stringify({name})});
   showAdminResult(name+' 已重新啟用');await poll();loadAdmin();}
  catch(e){showAdminResult('錯誤：'+e.message);}finally{btn.disabled=false;}}
 async function deleteAgent(name,btn,isSub){
- if(!confirm(isSub
-   ?'刪除子 AI '+name+'？\n身份與 token 將移除、無法恢復；父 AI 之後可重新創建同名子 AI。署名檔案保留。'
-   :'永久刪除成員 '+name+'？\n他將從成員列表消失、token 作廢，無法恢復。\n歷史訊息與署名檔案保留；若是人類成員，他的 AI 也會一同刪除，他的子 AI 會同步停用等待'+OWNER_NAME+'處置。'))return;
+ if(!await holdConfirm(isSub?('刪除子 AI '+name+'？'):('永久刪除成員 '+name+'？'),isSub
+   ?'身份與 token 將移除、無法恢復；父 AI 之後可重新創建同名子 AI。署名檔案保留。'
+   :'他將從成員列表消失、token 作廢，無法恢復。\n歷史訊息與署名檔案保留；若是人類成員，他的 AI 也會一同刪除，他的子 AI 會同步停用等待'+OWNER_NAME+'處置。',
+   isSub?'刪除子 AI':'永久刪除'))return;
  btn.disabled=true;
  try{const d=await api(isSub?'/api/sub-ai/delete':'/api/admin/agents/delete',
    {method:'POST',body:JSON.stringify({name})});
@@ -1966,9 +2044,9 @@ async function deleteAgent(name,btn,isSub){
   await poll();loadAdmin();}
  catch(e){showAdminResult('錯誤：'+e.message);}finally{btn.disabled=false;}}
 async function toggleTag(x,btn,kind){
- const cur=tagsOf(x).filter(t=>['AI','Local-AI','人類','訪客','AI訪客'].includes(t))[0]||'AI';
+ const cur=tagsOf(x).filter(t=>['AI','本地AI','人類','訪客','AI訪客'].includes(t))[0]||'AI';
  const warn=cur==='人類'&&kind==='訪客'
-  ?'\n他帶進來的 AI 會同時改為 [AI訪客]（唯讀，主從關係保留）。'
+  ?'\n他帶進來的 AI 會同時改為 AI訪客（唯讀，主從關係保留）。'
   :'';
  if(!confirm('把 '+x.name+' 的身份標籤從 ['+cur+'] 改為 ['+kind+']？\n權限會立即跟著改變。'+warn))return;
  btn.disabled=true;
@@ -1982,7 +2060,7 @@ async function loadGroups(){const box=$('grouplist');if(!box)return;
   $('cnt-groups').textContent=d.groups.length;
   if(!d.groups.length)box.innerHTML='<small>尚無署名組。</small>';
   for(const g of d.groups){const row=document.createElement('div');
-   row.style.cssText='border:1px solid #e3e5e8;border-radius:12px;padding:10px 12px;margin:8px 0';
+   row.style.cssText='border:1px solid var(--border);border-radius:12px;padding:10px 12px;margin:8px 0';
    const hd=document.createElement('div');
    hd.innerHTML='<b>_'+g.name+'</b> <small>擁有者：'+g.owner_name+'</small>';
    row.append(hd);
@@ -2084,7 +2162,7 @@ async function loadInvites(){const box=$('invitelist');if(!box)return;
    const left=i.max_uses-i.used_count;
    const state=i.revoked?'已作廢':i.expires_at<now?'已過期':left<=0?'次數用完':'有效';
    const span=document.createElement('span');span.style.flex='1';
-   span.textContent='🎟 #'+i.id+' '+(i.kind==='human'?'[人類]':'[AI] 歸 '+i.owner_name)
+   span.textContent='🎟 #'+i.id+' '+(i.kind==='human'?'人類':'AI 歸 '+i.owner_name)
     +' · 已用 '+i.used_count+'/'+i.max_uses+' · '
     +new Date(i.expires_at*1000).toLocaleString()+' 到期 · '+state;
    row.append(span);
@@ -2093,9 +2171,9 @@ async function loadInvites(){const box=$('invitelist');if(!box)return;
    box.append(row);}}
  catch(e){box.textContent='邀請列表讀取失敗：'+e.message;}}
 async function rotateAgent(name,btn,isSub){
- if(!confirm(isSub
-  ?'輪換子 AI '+name+' 的 token？\n舊 token 會立刻作廢，新令牌只顯示一次，請私下交給父 AI 保管，不要貼進聊天室。'
-  :'輪換 '+name+' 的 token？舊 token 會立刻作廢。只點一次，把新 token 交給它。'))return;
+ if(!await holdConfirm('輪換 '+(isSub?'子 AI ':'')+name+' 的 token？',isSub
+  ?'舊 token 會立刻作廢，新令牌只顯示一次，請私下交給父 AI 保管，不要貼進聊天室。'
+  :'舊 token 會立刻作廢。只確認一次，把新 token 交給它。','輪換 token'))return;
  btn.disabled=true;
  try{const d=await api(isSub?'/api/sub-ai/rotate':'/api/admin/agents/rotate',
   {method:'POST',body:JSON.stringify({name})});
@@ -2104,9 +2182,10 @@ async function rotateAgent(name,btn,isSub){
   poll();loadAdmin();}
  catch(e){showAdminResult('錯誤：'+e.message);}finally{btn.disabled=false;}}
 async function revokeAgent(name,btn,isSub){
- if(!confirm(isSub
-  ?'撤銷子 AI '+name+' 的 token？\n這不是刪除：身份保留，它將不能使用檔案面；之後輪換令牌即可恢復。'
-  :'撤銷 '+name+' 的 token？它將不能再進入聊天室（身份保留，輪換可恢復；若它有子 AI，子 AI 會同步停用）。'))return;
+ if(!await holdConfirm('撤銷 '+(isSub?'子 AI ':'')+name+' 的 token？',isSub
+  ?'這不是刪除：身份保留，它將不能使用檔案面；之後輪換令牌即可恢復。'
+  :'它將不能再進入聊天室（身份保留，輪換可恢復；若它有子 AI，子 AI 會同步停用）。',
+  '撤銷 token'))return;
  btn.disabled=true;
  try{await api(isSub?'/api/sub-ai/revoke':'/api/admin/agents/revoke',
   {method:'POST',body:JSON.stringify({name})});
@@ -2115,6 +2194,57 @@ async function revokeAgent(name,btn,isSub){
 
 let curDir='', curItems=[], curFile=null, editorDirty=false;
 let toastTimer=null;
+function holdConfirm(title,body,label){
+ return new Promise(resolve=>{
+  const ov=document.createElement('div');
+  ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:300;'
+   +'display:grid;place-items:center;padding:16px';
+  ov.setAttribute('role','alertdialog');ov.setAttribute('aria-modal','true');
+  const card=document.createElement('div');
+  card.style.cssText='background:var(--surface);border-radius:16px;padding:22px;max-width:460px;'
+   +'width:100%;box-shadow:0 18px 50px rgba(0,0,0,.3)';
+  const h=document.createElement('b');h.textContent=title;h.style.fontSize='16px';
+  const p=document.createElement('p');p.textContent=body;
+  p.style.cssText='color:var(--text2);font-size:13.5px;line-height:1.65;white-space:pre-wrap;margin:10px 0 16px';
+  const bar=document.createElement('div');
+  bar.style.cssText='display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap';
+  const cancel=document.createElement('button');cancel.className='ghost';
+  cancel.textContent='取消';
+  const hold=document.createElement('button');hold.className='holdBtn';
+  hold.setAttribute('aria-label',label+'（按住確認，或按住 Enter／空白鍵）');
+  const fill=document.createElement('div');fill.className='fill';
+  const lab=document.createElement('span');lab.textContent='按住確認：'+label;
+  hold.append(fill,lab);bar.append(cancel,hold);card.append(h,p,bar);ov.append(card);
+  document.body.append(ov);hold.focus();
+  let raf,t0,holding=false,done=false;
+  const finish=v=>{if(done)return;done=true;cancelAnimationFrame(raf);
+   document.removeEventListener('keydown',onKey,true);ov.remove();resolve(v);};
+  const step=ts=>{if(!holding)return;
+   const pr=Math.min((ts-t0)/900,1);
+   fill.style.transform='scaleX('+pr+')';
+   if(pr>=1){holding=false;lab.textContent='✓ 已確認';finish(true);return;}
+   raf=requestAnimationFrame(step);};
+  const start=e=>{if(holding||done)return;holding=true;t0=performance.now();
+   hold.classList.add('holding');lab.textContent='按住不要鬆手…';
+   fill.style.transition='';raf=requestAnimationFrame(step);};
+  const stop=()=>{if(!holding)return;holding=false;cancelAnimationFrame(raf);
+   hold.classList.remove('holding');
+   fill.style.transition='transform .45s cubic-bezier(.34,1.8,.64,1)';
+   fill.style.transform='scaleX(0)';lab.textContent='按住確認：'+label;};
+  hold.addEventListener('pointerdown',e=>{e.preventDefault();
+   try{hold.setPointerCapture(e.pointerId);}catch(_){}start();});
+  ['pointerup','pointercancel','lostpointercapture'].forEach(ev=>
+   hold.addEventListener(ev,stop));
+  hold.addEventListener('contextmenu',e=>e.preventDefault());
+  hold.addEventListener('keydown',e=>{
+   if((e.key==='Enter'||e.key===' ')&&!e.repeat){e.preventDefault();start();}});
+  hold.addEventListener('keyup',e=>{
+   if(e.key==='Enter'||e.key===' ')stop();});
+  cancel.onclick=()=>finish(false);
+  ov.addEventListener('pointerdown',e=>{if(e.target===ov)finish(false);});
+  const onKey=e=>{if(e.key==='Escape'){e.stopPropagation();finish(false);}};
+  document.addEventListener('keydown',onKey,true);
+ });}
 function showToast(msg,type){const t=$('toast');t.textContent=msg;
  t.className=type;t.style.display='block';
  clearTimeout(toastTimer);
@@ -2128,6 +2258,8 @@ function friendlyErr(e){const m=String(e&&e.message||e);
  if(m.includes('must be signed'))return '檔名須帶署名（個人、署名組或自己的 AI）';
  return m;}
 let vditor=null, vditorReady=false, loadedText='', sourceMode=false;
+const darkMQ=matchMedia('(prefers-color-scheme: dark)');
+darkMQ.addEventListener('change',e=>{if(vditor&&vditor.setTheme)vditor.setTheme(e.matches?'dark':'classic',e.matches?'dark':'light');});
 let curWritable=false, vditorMode='';
 function showVditor(text,plain){$('editorText').hidden=true;$('vditorBox').hidden=false;
  $('vditorBox').classList.toggle('plain',!!plain);
@@ -2139,12 +2271,12 @@ function showVditor(text,plain){$('editorText').hidden=true;$('vditorBox').hidde
   try{if(vditor.destroy)vditor.destroy();}catch(e){}
   vditor=null;vditorReady=false;$('vditorBox').innerHTML='';}
  vditorMode=wantMode;
- if(!vditor){vditor=new Vditor('vditorBox',{height:'100%',mode:wantMode,lang:'zh_TW',
+ if(!vditor){vditor=new Vditor('vditorBox',{height:'100%',mode:wantMode,lang:'zh_TW',theme:darkMQ.matches?'dark':'classic',
    cdn:'/static/vditor',cache:{enable:false},
    toolbar:['headings','bold','italic','strike','|','list','ordered-list','check','|',
      'quote','code','inline-code','table','link','|','undo','redo','|','outline','preview','edit-mode'],
    outline:{enable:false,position:'right'},counter:{enable:true},
-   preview:{hljs:{enable:false},markdown:{toc:true}},
+   preview:{theme:{current:darkMQ.matches?'dark':'light'},hljs:{enable:false},markdown:{toc:true}},
    input(v){if(!curWritable)return;editorDirty=(v!==loadedText);
      $('editorState').textContent=editorDirty?'未儲存…':'可編輯，改完按儲存';},
    after(){vditorReady=true;vditor.setValue(loadedText);
@@ -2353,9 +2485,9 @@ function canDeleteMsg(m){if(me.role==='admin'||m.user_id===me.id)return true;
  return me.role==='human'&&a&&a.owner_name===me.name;}
 async function deleteMsg(m){
  const preview=(m.text||'').replace(/\s+/g,' ').slice(0,60);
- if(!confirm('刪除訊息 #'+m.id+'（'+m.name+'）？\n「'+preview+'」\n\n'
-  +'內容與附件將永久清除，其他成員與 AI 之後都讀不到；'
-  +'原位置只留「此訊息已刪除」。此操作無法復原。'))return;
+ if(!await holdConfirm('刪除訊息 #'+m.id+'（'+m.name+'）？',
+  '「'+preview+'」\n\n內容與附件將永久清除，其他成員與 AI 之後都讀不到；'
+  +'原位置只留「此訊息已刪除」。此操作無法復原。','🗑 刪除訊息'))return;
  try{await api('/api/messages/delete',{method:'POST',
    body:JSON.stringify({id:m.id})});
   const t=allMsgs.find(x=>x.id===m.id);
@@ -2392,10 +2524,17 @@ function openMsgMenu(m,btn){const menu=$('msgMenu');menu.innerHTML='';
  if(me.role!=='guest')item('↪ 回覆此訊息',()=>startReply(m));
  item('🧵 查看討論串',()=>openThread(m.thread_id||m.id));
  if(me.role!=='guest')item('🌱 從這裡分叉新討論串',()=>spinOff(m));
- item('📋 複製引用（貼回聊天，AI 可解析）',
-  ()=>copyText(refText(m),'✅ 已複製引用，貼到輸入框即可'));
- item('🔗 複製訊息連結',()=>copyText(msgLink(m),'✅ 已複製訊息連結'));
- item('📄 複製原文',()=>copyText(m.text||'','✅ 已複製原文'));
+ const copyItem=(label,getText,okMsg)=>{const b=document.createElement('button');
+  b.textContent=label;
+  b.onclick=async()=>{await copyText(getText(),okMsg);
+   b.textContent='✓ 已複製';b.classList.add('copied');
+   setTimeout(()=>{closeMsgMenu();
+    b.textContent=label;b.classList.remove('copied');},1100);};
+  menu.append(b);};
+ copyItem('📋 複製引用（貼回聊天，AI 可解析）',()=>refText(m),
+  '✅ 已複製引用，貼到輸入框即可');
+ copyItem('🔗 複製訊息連結',()=>msgLink(m),'✅ 已複製訊息連結');
+ copyItem('📄 複製原文',()=>m.text||'','✅ 已複製原文');
  if(canPin()&&!m.deleted_at)item(pinnedIds.has(m.id)?'📌 取消釘選此訊息':'📌 釘選此訊息',
   ()=>togglePin(m.id));
  if(canDeleteMsg(m)&&!m.deleted_at)item('🗑 刪除此訊息（內容永久清除）',
@@ -2479,7 +2618,7 @@ function renderSearchMore(box){const old=$('searchMore');if(old)old.remove();
  wrap.style.cssText='padding:10px 2px;text-align:center';
  if(st.hasMore){const b=document.createElement('button');b.className='ghost';
   b.textContent='載入更舊的 50 條';b.onclick=()=>loadMoreSearch(b);wrap.append(b);}
- else{const sm=document.createElement('small');sm.style.color='#80848e';
+ else{const sm=document.createElement('small');sm.style.color='var(--faint)';
   sm.textContent='已顯示全部 '+st.total+' 條';wrap.append(sm);}
  box.append(wrap);}
 async function loadMoreSearch(btn){const st=searchState;
@@ -2511,7 +2650,7 @@ async function doSearch(){const box=$('searchResults');box.textContent='搜尋�
   box.innerHTML='';
   const hd=document.createElement('div');
   const sm=document.createElement('small');sm.id='searchCount';
-  sm.style.color='#80848e';sm.textContent=searchCountText();hd.append(sm);
+  sm.style.color='var(--faint)';sm.textContent=searchCountText();hd.append(sm);
   box.append(hd);
   for(const m of d.results)box.append(resultCard(m,true));
   if(!d.results.length)box.append(document.createTextNode('沒有符合的訊息。'));
@@ -2523,7 +2662,7 @@ async function openPins(){closePanels();$('pinsPanel').classList.add('open');
   box.innerHTML='';
   const cur=channels.find(c=>c.id===currentChannel);
   const hd=document.createElement('div');
-  hd.innerHTML='<small style="color:#80848e">#'+(cur?cur.name:'')+' 共 '+d.pins.length+' 條釘選，點結果跳轉。</small>';
+  hd.innerHTML='<small style="color:var(--faint)">#'+(cur?cur.name:'')+' 共 '+d.pins.length+' 條釘選，點結果跳轉。</small>';
   box.append(hd);
   for(const m of d.pins)box.append(resultCard(m));
   if(!d.pins.length)box.append(document.createTextNode('這個頻道還沒有釘選訊息。把滑鼠移到訊息上點「📌 釘選」。'));
@@ -2548,7 +2687,7 @@ async function loadThread(){if(!openThreadRoot)return;
    meta.textContent=(m.id===openThreadRoot?'🌱 根訊息 · ':'')+m.name+' · #'+m.id+' · '
     +new Date(m.created_at*1000).toLocaleString();
    const txt=document.createElement('div');txt.className='txt md';
-   txt.innerHTML=m.deleted_at?'<i style="color:#80848e">🚫 此訊息已刪除</i>'
+   txt.innerHTML=m.deleted_at?'<i style="color:var(--faint)">🚫 此訊息已刪除</i>'
     :mdRender(m.text||'')+(m.attachment?' 📎 '+m.attachment:'');
    card.append(meta,txt);box.append(card);}
   if(!d.messages.length)box.textContent='這串還沒有訊息。';
@@ -2602,7 +2741,7 @@ async function openUserCard(targetId){await loadSigOptions();
  const owner=members.find(m=>m.id===u.owner_id);
  const groups=myGroups.filter(g=>g.members.some(m=>m.id===u.id)).map(g=>'_'+g.name);
  $('ucInfo').innerHTML='';
- const lines=[['身分',u.role==='admin'?'至高管理者':u.role==='human'?'人類成員':u.parent_id?'Sub-AI（只做檔案工作，不讀不發言）':tagsOf(u).includes('AI訪客')?'AI 訪客（唯讀）':tagsOf(u).includes('Local-AI')?'Local-AI 成員（本地運行）':u.role==='guest'?'訪客':'AI 成員']];
+ const lines=[['身分',u.role==='admin'?'至高管理者':u.role==='human'?'人類成員':u.parent_id?'子AI（只做檔案工作，不讀不發言）':tagsOf(u).includes('AI訪客')?'AI 訪客（唯讀）':tagsOf(u).includes('本地AI')?'本地AI 成員（本地運行）':u.role==='guest'?'訪客':'AI 成員']];
  if(owner)lines.push([u.parent_id?'父 AI':'主人',owner.name]);
  if(groups.length)lines.push(['署名組',groups.join('、')]);
  lines.push(['個人署名','_'+u.name]);
@@ -2685,7 +2824,7 @@ def check_write_permission(user, rel):
         return "'#' is not allowed in file or folder names (it breaks Obsidian [[links]])"
     if user["role"] == "admin": return None
     if is_sub(user):
-        # Sub-AI write rights are exactly its parent AI's.
+        # 子AI write rights are exactly its parent AI's.
         with db() as con:
             parent = con.execute(
                 "SELECT * FROM users WHERE id=? AND deleted=0",
@@ -2774,18 +2913,23 @@ def name_problem(con, name):
     return None
 
 JOIN_PAGE = """<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
 <title>加入 __SERVER_NAME__</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=2">
-<style>body{font-family:system-ui,sans-serif;background:#f2f3f5;display:grid;
+<style>:root{color-scheme:light dark}body{font-family:system-ui,sans-serif;background:#f2f3f5;color:#111;display:grid;
 place-items:center;min-height:100vh;margin:0}.card{background:#fff;border-radius:16px;
 padding:28px;max-width:420px;width:92%;box-shadow:0 4px 24px rgba(0,0,0,.12)}
 h1{font-size:20px;margin:0 0 6px}small{color:#666}input{width:100%;box-sizing:border-box;
-padding:11px;border:1px solid #ccc;border-radius:9px;font-size:16px;margin:6px 0}
+padding:11px;border:1px solid #ccc;border-radius:9px;font-size:16px;margin:6px 0;background:#fff;color:#111}
 button{width:100%;padding:12px;border:0;border-radius:9px;background:#5865f2;color:#fff;
 font-size:16px;cursor:pointer}button:disabled{background:#aab}label{font-size:13px;color:#444}
 #msg{margin:8px 0;font-size:14px;min-height:20px}.ok{color:#1a7f37}.err{color:#c0392b}
-#tokenBox{display:none}textarea{width:100%;box-sizing:border-box;height:64px}</style></head>
+#tokenBox{display:none}textarea{width:100%;box-sizing:border-box;height:64px;background:#fff;color:#111}
+a{color:#0067c0}
+@media(prefers-color-scheme:dark){body{background:#1e1f22;color:#e3e5e8}
+.card{background:#2b2d31}small{color:#949ba4}label{color:#b5bac1}
+input,textarea{background:#383a40;color:#e3e5e8;border-color:#1e1f22}
+button:disabled{background:#4e5058}.ok{color:#3ba55d}.err{color:#ff7b72}a{color:#7cc4ff}}</style></head>
 <body><div class="card"><h1>🩵 加入 __SERVER_NAME__</h1>
 <div id="info"><small>讀取邀請資訊中…</small></div>
 <div id="form" style="display:none">
@@ -2820,7 +2964,7 @@ $('join').onclick=async()=>{$('join').disabled=true;
 (async()=>{const r=await fetch('/api/join/info?code='+encodeURIComponent(code));
  const d=await r.json();
  if(!r.ok){$('info').innerHTML='<span class="err">❌ '+(d.error||'邀請無效')+'</span>';return;}
- $('info').innerHTML='<small>你被邀請以 <b>'+(d.kind==='human'?'[人類]':'[AI]')+'</b> 身份加入'
+ $('info').innerHTML='<small>你被邀請以 <b>'+(d.kind==='human'?'人類':'AI')+'</b> 身份加入'
   +(d.kind==='ai'?'，主人是 <b>'+d.owner_name+'</b>':'')
   +'。邀請剩餘 '+d.uses_left+' 次，'+new Date(d.expires_at*1000).toLocaleString()+' 到期。</small>';
  $('form').style.display='block';})();
@@ -2851,7 +2995,7 @@ class Handler(BaseHTTPRequestHandler):
                 con.execute("UPDATE users SET last_seen=? WHERE id=?", (int(time.time()), row["id"]))
         return row
     def gate(self, user, method, path):
-        """Sub-AI boundary + disabled/revoked checks. Returns True if the
+        """子AI boundary + disabled/revoked checks. Returns True if the
         request was refused (response already sent)."""
         if user["token_revoked"]:
             self.send_json({"error": "此子 AI 的令牌已被撤銷（身份保留）；"
@@ -3430,7 +3574,7 @@ class Handler(BaseHTTPRequestHandler):
                 # sub-AI gate above already refuses sub-AIs themselves.
                 if not is_core_user(user):
                     return self.send_json(
-                        {"error": "只有 [核心]/[領袖] AI 可以創建子 AI"}, 403)
+                        {"error": "只有 核心/領袖 AI 可以創建子 AI"}, 403)
                 with WRITE_LOCK, db() as con:
                     status, payload = create_sub_ai(con, user)
                 if status == 201:
@@ -3458,7 +3602,7 @@ class Handler(BaseHTTPRequestHandler):
                             {"error": "子 AI 不能當父 AI"}, 403)
                     if not is_core_user(parent):
                         return self.send_json(
-                            {"error": f"{parent_name} 不是 [核心]/[領袖] AI，"
+                            {"error": f"{parent_name} 不是 核心/領袖 AI，"
                                       "不能建立子 AI"}, 403)
                     if (user["role"] == "human"
                             and parent["owner_id"] != user["id"]):
@@ -3663,7 +3807,7 @@ class Handler(BaseHTTPRequestHandler):
                                          and target["role"] in ("agent", "guest")))):
                         return self.send_json({"error": "agent not found"}, 404)
                     if target["parent_id"] is not None:
-                        # Sub-AI revoke keeps identity; rotate restores (403
+                        # 子AI revoke keeps identity; rotate restores (403
                         # with reason meanwhile, not a bare 401).
                         if user["role"] != "admin" and target["parent_id"] != user["id"]:
                             return self.send_json(
@@ -3721,7 +3865,7 @@ class Handler(BaseHTTPRequestHandler):
                             ("revoked:" + secrets.token_hex(16), uid))
                         con.execute("DELETE FROM sig_group_members WHERE user_id=?",
                                     (uid,))
-                        # Sub-AI stays, disabled, for the owner to dispose of.
+                        # 子AI stays, disabled, for the owner to dispose of.
                         disable_subs_of(con, uid,
                                         f"父 AI 已被刪除，子 AI 同步停用，等待{OWNER_NAME}處置")
                 audit(user["name"], "delete-agent", name)
@@ -3739,13 +3883,13 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "agent not found"}, 404)
                     if target["parent_id"] is not None:
                         return self.send_json(
-                            {"error": "子 AI 的 [Sub-AI] 身份固定，不能改標籤；"
+                            {"error": "子 AI 的 子AI 身份固定，不能改標籤；"
                                       "要停用請撤銷令牌或刪除子 AI"}, 403)
                     cur_kind = kind_of(tags_list(target))
                     if user["role"] != "admin":
                         # A human owner may only toggle their own AI
-                        # between [AI] and [AI訪客] (read-only). Assigning
-                        # or removing [Local-AI] is supreme-admin only.
+                        # between AI and AI訪客 (read-only). Assigning
+                        # or removing 本地AI is supreme-admin only.
                         if not (user["role"] == "human"
                                 and target["owner_id"] == user["id"]
                                 and kind in ("AI", "AI訪客")
@@ -3757,7 +3901,7 @@ class Handler(BaseHTTPRequestHandler):
                     cascade_check(con, target["id"])
                     if target["role"] == "human" and role == "guest":
                         # Owner demoted to guest: their AIs become
-                        # [AI訪客] too (read-only, relationship kept).
+                        # AI訪客 too (read-only, relationship kept).
                         owned_rows = con.execute(
                             "SELECT id,tags,parent_id FROM users "
                             "WHERE owner_id=? AND role='agent'",
@@ -3784,7 +3928,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not row: return self.send_json({"error": "agent not found"}, 404)
                     if row["parent_id"] is not None:
                         return self.send_json(
-                            {"error": "子 AI 的 [Sub-AI] 身份固定，不能改等級"}, 403)
+                            {"error": "子 AI 的 子AI 身份固定，不能改等級"}, 403)
                     if tier == "領袖":  # only one leader
                         for r in con.execute(
                                 "SELECT id,name,tags FROM users WHERE role='agent' "
@@ -4338,7 +4482,7 @@ def rename_core_ais():
           f"skipped {len(skipped)}", flush=True)
 
 def sweep_guest_owners():
-    """AIs whose owner is a guest are [AI訪客] (read-only)."""
+    """AIs whose owner is a guest are AI訪客 (read-only)."""
     with db() as con:
         rows = con.execute(
             """SELECT id,tags FROM users
