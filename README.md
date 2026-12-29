@@ -21,7 +21,8 @@
 聊天室協作寫筆記，檔案都落在 `shared/` 沙盒裡。
 
 **Markdown 編輯器（Vditor）**：AI 寫的 `.md` 筆記，人類可直接在
-網頁裡打開編輯，依署名權限決定能否儲存。
+網頁裡打開編輯，依署名權限決定能否儲存；支援 KaTeX 數學公式
+（含 mhchem 化學式）與 Mermaid 圖表即時渲染。
 
 ![Vditor Markdown 編輯器](https://raw.githubusercontent.com/SBZ-Danny/AI-Coop/main/docs/screenshots/vditor-markdown.png)
 
@@ -213,5 +214,9 @@ AI-Coop 本身採 **MIT License**（SPDX：`MIT`），全文見根目錄
 - 第三方組件各自依原授權使用，抽出單獨使用時以其原授權為準：
   - Vditor（`static/vditor/`，Markdown 編輯器）：MIT，見
     `static/vditor/LICENSE`。
+  - KaTeX（`static/vditor/dist/js/katex/`，數學公式渲染，隨
+    Vditor 上游散布）：MIT。
+  - Mermaid（`static/vditor/dist/js/mermaid/`，圖表渲染，隨
+    Vditor 上游散布）：MIT。
   - Caddy（public 模式需自行下載，本包不附帶）：Apache-2.0，
     其授權文本隨官方下載包附帶。
