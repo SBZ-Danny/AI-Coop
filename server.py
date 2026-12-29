@@ -163,6 +163,9 @@ MAX_DIFF_CHARS = 20000           # diff text cap in the response
 # shared/, so the Obsidian vault stays clean.
 MAX_VERSIONS_PER_FILE = 20       # snapshots kept per shared file
 MAX_VERSIONS_TOTAL_BYTES = 200 * 1024 * 1024  # global snapshot budget
+PENDING_DELETE_DAYS = 7          # soft-delete grace period before purge
+PENDING_DELETE_SECONDS = PENDING_DELETE_DAYS * 24 * 60 * 60
+FILE_OP_LOCK = threading.RLock()  # serialize file writes/delete/restore/purge
 CONTEXT_MAX_FILE = 1024 * 1024   # per-file cap for /api/context scanning
 CONTEXT_TEXT_EXTS = {".md", ".txt", ".json", ".csv", ".py", ".js", ".html",
                      ".css", ".xml", ".yaml", ".yml", ".toml", ".ini", ".log"}
@@ -258,6 +261,11 @@ def init_db():
           action TEXT NOT NULL DEFAULT 'write', ts INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_file_versions_path
           ON file_versions(path, id);
+        CREATE TABLE IF NOT EXISTS pending_deletions(
+          path TEXT PRIMARY KEY, marked_at INTEGER NOT NULL,
+          purge_at INTEGER NOT NULL, marked_by TEXT NOT NULL DEFAULT '');
+        CREATE INDEX IF NOT EXISTS idx_pending_deletions_purge
+          ON pending_deletions(purge_at);
         """)
         # v2 migrations (idempotent): member tags + message channel.
         ucols = [r[1] for r in con.execute("PRAGMA table_info(users)")]
@@ -415,10 +423,21 @@ def file_meta(p):
             "modified_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z",
                                           time.localtime(mtime))}
 
+def _pending_paths(con):
+    if not con.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='pending_deletions'").fetchone():
+        return set()
+    return {r[0] for r in con.execute("SELECT path FROM pending_deletions")}
+
 def _prune_versions(con):
-    """Enforce per-file and global snapshot caps; drop unreferenced blobs."""
-    rows = con.execute(
+    """Enforce per-file and global snapshot caps; drop unreferenced blobs.
+    A file marked [待刪除] keeps its whole history until restore/purge, so
+    pending paths are exempt from both caps."""
+    pending = _pending_paths(con)
+    rows = [r for r in con.execute(
         "SELECT id,path,hash,size FROM file_versions ORDER BY id").fetchall()
+        if r["path"] not in pending]
     by_path = {}
     for r in rows: by_path.setdefault(r["path"], []).append(r)
     drop = []
@@ -453,6 +472,9 @@ def snapshot_version(rel, p, writer, action):
     blob + DB index row; identical consecutive snapshots are skipped.
     Best effort: a snapshot failure never blocks the write itself."""
     try:
+        with db() as con:
+            if rel in _pending_paths(con):
+                return None  # pending bundle is frozen until restore/purge
         if not p.is_file() or p.stat().st_size > MAX_UPLOAD: return None
         raw = p.read_bytes()
         digest = hashlib.sha256(raw).hexdigest()
@@ -763,8 +785,8 @@ Conditional write:   add "if_match":"<sha256 you last read>" to write/upload
                      responses and /api/files/hash carry sha256/etag; the
                      download response carries an ETag header.
 Version history:     GET  /api/files/versions?path=notes/hello.txt
-                     (snapshots taken automatically before every overwrite
-                      or delete; newest first, last 20 per file kept)
+                     (snapshots taken automatically before every overwrite;
+                      newest first, last 20 per file kept)
                      GET  /api/files/versions/get?path=...&id=<version id>
                      GET  /api/files/versions/diff?path=...&id=<version id>
                           (snapshot vs current file)
@@ -772,6 +794,23 @@ Version history:     GET  /api/files/versions?path=notes/hello.txt
                           (restores that snapshot; the state it replaces is
                            itself snapshotted first, so revert is undoable.
                            Usual signature write rules apply.)
+File metadata:       GET  /api/files/meta?path=notes/hello.txt
+                     (current metadata, pending_deletion state, and your
+                      can_delete/can_restore/can_purge permissions)
+Delete (soft):       POST /api/files/delete {"path":"notes/hello.txt"}
+                     (marks the file AND all its history [待刪除] for 7 days;
+                      it stays readable under its original read permissions,
+                      writes/reverts are frozen, and it is purged automatically
+                      at purge_at unless restored. The server also scans for
+                      overdue pending deletions on every startup. Marking or
+                      restoring requires admin/core/leader, or the usual
+                      signature write right to that file; guests cannot.)
+Restore deletion:    POST /api/files/delete/restore {"path":"notes/hello.txt"}
+Purge (irreversible): POST /api/files/delete/purge
+                        {"path":"notes/hello.txt","confirm":"PURGE"}
+                     (admin and 核心/領袖 AI only, not sub-AIs; immediately
+                      deletes the current file, every history snapshot and
+                      unreferenced blobs. There is no undo.)
 Context assembly:    POST /api/context {"query":"...","budget_tokens":2000}
                      (optional "paths":["notes/"] to scope it. Returns the
                       most relevant excerpts from shared text files within
@@ -1087,8 +1126,19 @@ button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visi
 .fitem:hover{background:var(--hover)}.fitem.active{background:var(--bubble-me)}
 .fitem .fn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fitem .fs{color:var(--faint);font-size:11px;flex:none}
+.fitem.pending .fn{color:#d92d20}
+.pendingBadge{flex:none;background:#d92d20;color:#fff;border-radius:5px;
+ padding:1px 5px;font-size:11px;font-weight:800;white-space:nowrap}
+#pendingBanner{display:none;padding:10px 14px;background:var(--err-bg);
+ border-bottom:1px solid var(--err-border);color:#d92d20;font-weight:800;
+ font-size:15px;line-height:1.45}
+#pendingBanner.show{display:block}
+#pendingBanner small{display:block;color:#d92d20;font-weight:600}
+button.restoreBtn{background:#12805c;color:#fff;font-weight:800}
+button.deleteBtn{background:var(--hold-bg);color:var(--danger-text);font-weight:700}
+button.purgeBtn{background:#d92d20;color:#fff;font-weight:800}
 #editor{flex:1;display:flex;flex-direction:column;min-width:0}
-#editor .ehd{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border-soft)}
+#editor .ehd{display:flex;gap:8px;align-items:center;padding:10px 14px;border-bottom:1px solid var(--border-soft);flex-wrap:wrap}
 #editor .ehd .path{flex:1;font-weight:700;font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #toast{position:fixed;top:22px;left:50%;transform:translateX(-50%);z-index:200;
  padding:14px 22px;border-radius:14px;font-size:16px;font-weight:700;color:#fff;
@@ -1320,7 +1370,11 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
     <button class="ghost" id="srcBtn" hidden onclick="toggleSource()">源碼</button>
     <button class="ghost" id="verBtn" hidden onclick="showVersions()">版本</button>
     <button class="ghost" id="dlBtn" hidden onclick="downloadCurrent()">下載</button>
+    <button class="deleteBtn" id="deleteFileBtn" hidden onclick="deleteCurrent()">標記待刪除</button>
+    <button class="restoreBtn" id="restoreFileBtn" hidden onclick="restoreCurrent()">恢復檔案</button>
+    <button class="purgeBtn" id="purgeFileBtn" hidden onclick="purgeCurrent()">徹底刪除</button>
     <button id="saveBtn" hidden onclick="saveFile()">儲存</button></div>
+   <div id="pendingBanner" role="alert"></div>
    <div class="empty" id="editorEmpty">左邊選一個檔案來查看或編輯。<br>
     <small>人類成員可編輯自己署名、自己 AI 署名與所屬署名組文件；訪客唯讀。</small></div>
    <div id="vditorBox" hidden></div>
@@ -1425,7 +1479,8 @@ const $=id=>document.getElementById(id);
 // 下次更新在陣列最前加一筆 {title:'The XXX update',date:'YYYY-MM-DD',items:[...]} 即可。
 const UPDATE_LOG=[
  {title:'The Version history update',date:'2026-12-29',items:[
-  '檔案版本歷史：覆寫或刪除前自動快照舊版，編輯器新增「版本」按鈕，可查看歷史並還原（每檔保留最近 20 份）。',
+  '檔案版本歷史：覆寫前自動快照舊版，編輯器新增「版本」按鈕，可查看歷史並還原（每檔保留最近 20 份）。',
+  '刪除檔案改為先標記「待刪除」：檔案連同全部歷史版本保留原有可讀權限 7 天，編輯器以紅字顯示徹底刪除時間，可按綠色按鈕恢復；管理員及核心 AI 亦可長按確認直接徹底刪除。伺服器每次開啟都會掃描並清除已過期的待刪除檔案。',
   '條件寫入：檔案在你開啟後被其他人修改時，儲存會先提示，不再靜默覆蓋對方的版本。',
   '上下文組裝：AI 可按 token 預算取得附引用的相關摘錄，不必整份讀檔。',
   'Markdown 編輯器支援 KaTeX 數學公式與 Mermaid 圖表渲染，淺色與深色均可讀。']},
@@ -2383,11 +2438,79 @@ function friendlyErr(e){const m=String(e&&e.message||e);
  if(m.includes('guest'))return '訪客是唯讀的，不能儲存';
  if(m.includes('signature group'))return '這份文件受署名組保護，只有組成員能寫';
  if(m.includes('must be signed'))return '檔名須帶署名（個人、署名組或自己的 AI）';
+ if(m.includes('pending deletion'))return '此檔案已標記 [待刪除]，請先恢復檔案';
+ if(m.includes('admin or core'))return '只有管理員及核心 AI 可以徹底刪除檔案';
  return m;}
 let vditor=null, vditorReady=false, loadedText='', sourceMode=false, loadedEtag=null;
 const darkMQ=matchMedia('(prefers-color-scheme: dark)');
 darkMQ.addEventListener('change',e=>{if(vditor&&vditor.setTheme)vditor.setTheme(e.matches?'dark':'classic',e.matches?'dark':'light');});
 let curWritable=false, vditorMode='';
+let curPending=null, curCanDelete=false, curCanRestore=false, curCanPurge=false;
+function fmtPurgeTime(ts){const d=new Date(ts*1000),p=n=>String(n).padStart(2,'0');
+ return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '
+  +p(d.getHours())+':'+p(d.getMinutes());}
+function renderPendingState(){
+ const banner=$('pendingBanner');
+ if(curPending){
+  banner.innerHTML='';
+  banner.append(document.createTextNode(
+   '此檔案將於 '+fmtPurgeTime(curPending.purge_at)+' 徹底刪除'));
+  const small=document.createElement('small');
+  small.textContent='[待刪除] 檔案與全部歷史版本仍按原有權限可讀；恢復前不能編輯或還原版本。'
+   +(curPending.marked_by?' 由 '+curPending.marked_by+' 標記。':'');
+  banner.append(small);banner.classList.add('show');
+ }else{banner.textContent='';banner.classList.remove('show');}
+ $('deleteFileBtn').hidden=!!curPending||!curCanDelete;
+ $('restoreFileBtn').hidden=!curPending||!curCanRestore;
+ $('purgeFileBtn').hidden=!curCanPurge;
+ if(curPending)$('saveBtn').hidden=true;
+}
+async function refreshFileMeta(path){
+ try{const d=await api('/api/files/meta?path='+encodeURIComponent(path));
+  if(curFile!==path)return d;
+  curPending=d.pending_deletion||null;
+  curCanDelete=!!d.can_delete;curCanRestore=!!d.can_restore;
+  curCanPurge=!!d.can_purge;renderPendingState();return d;
+ }catch(e){if(curFile===path){curPending=null;curCanDelete=false;
+   curCanRestore=false;curCanPurge=false;renderPendingState();}
+  return null;}
+}
+async function deleteCurrent(){if(!curFile||curPending)return;
+ if(editorDirty&&!confirm('有未儲存的修改，標記待刪除後將不能編輯。確定繼續？'))return;
+ if(!confirm('將「'+curFile+'」連同全部歷史版本標記為 [待刪除]？\n\n'
+  +'檔案會維持原有可讀權限，7 天後自動徹底刪除；期間可按綠色「恢復檔案」取消。'))return;
+ try{const d=await api('/api/files/delete',{method:'POST',
+   body:JSON.stringify({path:curFile})});
+  editorDirty=false;showToast('🗑 已標記待刪除，將於 '
+   +fmtPurgeTime(d.pending_deletion.purge_at)+' 徹底刪除','ok');
+  await loadDir(curDir);openFile(curFile,true);
+ }catch(e){showToast('❌ 標記待刪除失敗：'+friendlyErr(e),'err');}}
+async function restoreCurrent(){if(!curFile||!curPending)return;
+ try{await api('/api/files/delete/restore',{method:'POST',
+   body:JSON.stringify({path:curFile})});
+  showToast('✅ 已恢復檔案：'+curFile,'ok');
+  await loadDir(curDir);openFile(curFile,true);
+ }catch(e){showToast('❌ 恢復失敗：'+friendlyErr(e),'err');}}
+async function purgeCurrent(){if(!curFile||!curCanPurge)return;
+ const path=curFile;
+ if(!await holdConfirm('徹底刪除「'+path+'」？',
+  '此為不可逆操作：現行檔案連同全部歷史版本會立即徹底刪除，無法恢復。'
+  +(curPending?'\n\n此檔案目前已標記 [待刪除]，原定 '
+    +fmtPurgeTime(curPending.purge_at)+' 自動徹底刪除。':''),
+  '徹底刪除'))return;
+ try{await api('/api/files/delete/purge',{method:'POST',
+   body:JSON.stringify({path,confirm:'PURGE'})});
+  showToast('✅ 已徹底刪除：'+path,'ok');
+  curFile=null;curPending=null;curCanDelete=false;curCanRestore=false;
+  curCanPurge=false;editorDirty=false;renderPendingState();
+  $('editorPath').textContent='未選擇檔案';
+  $('editorState').textContent='已徹底刪除';
+  $('dlBtn').hidden=true;$('verBtn').hidden=true;$('srcBtn').hidden=true;
+  $('saveBtn').hidden=true;$('vditorBox').hidden=true;
+  $('editorText').hidden=true;$('editorImg').style.display='none';
+  $('editorEmpty').style.display='grid';
+  await loadDir(curDir);
+ }catch(e){showToast('❌ 徹底刪除失敗：'+friendlyErr(e),'err');}}
 function showVditor(text,plain){$('editorText').hidden=true;$('vditorBox').hidden=false;
  $('vditorBox').classList.toggle('plain',!!plain);
  $('vditorBox').classList.toggle('readonly',!curWritable);
@@ -2464,12 +2587,19 @@ function renderFileList(){const q=($('fileSearch').value||'').toLowerCase();
   up.onclick=()=>loadDir(curDir.split('/').slice(0,-1).join('/'));box.append(up);}
  for(const it of curItems){if(q&&!it.name.toLowerCase().includes(q))continue;
   const b=document.createElement('button');
-  b.className='fitem'+(curFile===it.path?' active':'');
+  b.className='fitem'+(curFile===it.path?' active':'')
+   +(it.pending_deletion?' pending':'');
   const icon=document.createElement('span');
   icon.textContent=it.is_dir?'📁':/\.(png|jpe?g|gif|webp)$/i.test(it.name)?'🖼️':'📄';
   const fn=document.createElement('span');fn.className='fn';fn.textContent=it.name;
   const fs=document.createElement('span');fs.className='fs';fs.textContent=fmtSize(it.size);
-  b.append(icon,fn,fs);
+  b.append(icon,fn);
+  if(it.pending_deletion){
+   const badge=document.createElement('span');badge.className='pendingBadge';
+   badge.textContent='待刪除';
+   badge.title='此檔案將於 '+fmtPurgeTime(it.pending_deletion.purge_at)+' 徹底刪除';
+   b.append(badge);}
+  b.append(fs);
   b.onclick=()=>it.is_dir?loadDir(it.path):openFile(it.path);
   box.append(b);}}
 
@@ -2495,6 +2625,8 @@ async function openFile(path,skipDirty){
  if(!myGroups.length)await loadSigOptions();
  if(!skipDirty&&editorDirty&&!confirm('有未儲存的修改，確定切換檔案？'))return;
  curFile=path;editorDirty=false;renderFileList();
+ curPending=null;curCanDelete=false;curCanRestore=false;curCanPurge=false;
+ renderPendingState();refreshFileMeta(path);
  $('editorPath').textContent=path;$('editorState').textContent='讀取中…';
  $('dlBtn').hidden=false;
  const isImg=/\.(png|jpe?g|gif|webp)$/i.test(path);
@@ -2505,7 +2637,8 @@ async function openFile(path,skipDirty){
   img.onerror=()=>{showToast('❌ 找不到檔案：shared/'+path,'err');
    $('editorState').textContent='讀取失敗：找不到檔案';};
   img.src='/api/files/download?path='+encodeURIComponent(path)+'&token='+encodeURIComponent(token);
-  box.append(img);$('editorState').textContent='圖片（唯讀）';curWritable=false;return;}
+  box.append(img);$('editorState').textContent='圖片（唯讀）';curWritable=false;
+  refreshFileMeta(path);return;}
  $('editorImg').style.display='none';
  try{const r=await fetch('/api/files/download?path='+encodeURIComponent(path),
    {headers:{'Authorization':'Bearer '+token}});
@@ -2514,10 +2647,12 @@ async function openFile(path,skipDirty){
   $('verBtn').hidden=false;
   const text=await r.text();
   loadedText=text;sourceMode=false;
-  curWritable=canWriteFile(path);
+  const meta=await refreshFileMeta(path);
+  curWritable=canWriteFile(path)&&!curPending;
   $('saveBtn').hidden=!curWritable;
   const st=$('editorState');st.style.color='';st.style.fontWeight='';
-  st.textContent=curWritable?'可編輯，改完按儲存':'唯讀（無權編輯此檔案）';
+  st.textContent=curPending?'[待刪除] 唯讀，恢復後才可編輯'
+   :curWritable?'可編輯，改完按儲存':'唯讀（無權編輯此檔案）';
   if(/\.(md|txt)$/i.test(path)&&window.Vditor){showVditor(text,/\.txt$/i.test(path));}
   else if(text.indexOf('\u0000')<0
     &&!/\.(zip|7z|rar|gz|tar|pdf|exe|dll|bin|docx?|xlsx?|pptx?|mp[34]|wav|ogg|webm|mov|avi|mkv|iso)$/i.test(path)){
@@ -2558,9 +2693,12 @@ async function saveFile(force){if(!curFile)return;
  finally{btn.disabled=false;}}
 async function showVersions(){if(!curFile)return;
  try{const d=await api('/api/files/versions?path='+encodeURIComponent(curFile));
-  if(!d.versions.length){showToast('尚無歷史版本（覆寫或刪除時會自動快照）','ok');return;}
+  if(!d.versions.length){showToast('尚無歷史版本（覆寫時會自動快照）','ok');return;}
   const lines=d.versions.map(v=>'#'+v.id+'  '+new Date(v.ts*1000).toLocaleString()
    +'  '+v.writer+'  '+v.action+'  '+v.size+' bytes').join('\n');
+  if(d.pending_deletion){alert('版本歷史（最新在上）：\n'+lines
+   +'\n\n[待刪除] 此檔案將於 '+fmtPurgeTime(d.pending_deletion.purge_at)
+   +' 徹底刪除；恢復檔案前不能還原版本。');return;}
   const pick=prompt('版本歷史（最新在上，保留最近 '+d.keep_per_file+' 份）：\n'+lines
    +'\n\n輸入要還原的版本編號（還原前的現行版也會先快照）：');
   if(!pick)return;
@@ -2933,7 +3071,10 @@ const AUDIT_LABELS={'create-agent':'建立 AI 成員','create-human':'建立人�
  'delete-agent':'刪除成員','tag-agent':'變更身分標籤','tier-agent':'變更 AI 等級',
  'create-channel':'建立頻道','rename-channel':'重新命名頻道','archive-channel':'封存頻道','restore-channel':'還原頻道','create-sig-group':'建立署名組','delete-sig-group':'刪除署名組',
  'sig-group-add':'加入署名組成員','sig-group-remove':'移出署名組成員',
- 'pin':'釘選訊息','unpin':'取消釘選','delete-message':'刪除訊息','write':'寫入檔案','delete':'刪除檔案'};
+ 'pin':'釘選訊息','unpin':'取消釘選','delete-message':'刪除訊息','write':'寫入檔案',
+ 'delete':'刪除檔案','delete-pending':'標記檔案待刪除',
+ 'restore-delete':'恢復待刪除檔案','purge-file':'徹底刪除檔案',
+ 'auto-purge-file':'自動徹底刪除過期待刪除檔案'};
 function openAudit(){$('auditOverlay').classList.add('open');loadAudit();}
 function closeAudit(){$('auditOverlay').classList.remove('open');}
 async function loadAudit(){
@@ -3052,6 +3193,162 @@ def check_write_permission(user, rel):
     return ("new files must be signed with your full name, "
             "with a hyphen not #: _" + user["name"].replace("#", "-"))
 
+def _is_hidden_rel(rel):
+    return any(x.startswith(".") for x in rel.replace("\\", "/").split("/") if x)
+
+def can_read_file_path(user, rel):
+    """Original read rule, made explicit: shared files are readable by every
+    member (including guests); hidden folders are admin-only. A pending
+    deletion does not change this."""
+    return user["role"] == "admin" or not _is_hidden_rel(rel)
+
+def can_purge_file(user):
+    """Direct irreversible purge: admin + 核心/領袖 AI only (not sub-AIs)."""
+    return user["role"] == "admin" or (is_core_user(user) and not is_sub(user))
+
+def can_mark_or_restore_delete(user, rel):
+    if user["role"] == "guest" or "AI訪客" in tags_list(user):
+        return False
+    if user["role"] == "admin" or (is_core_user(user) and not is_sub(user)):
+        return True
+    return check_write_permission(user, rel) is None
+
+def pending_deletion(rel):
+    with db() as con:
+        if "pending_deletions" not in {
+                r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}:
+            return None
+        row = con.execute(
+            "SELECT path,marked_at,purge_at,marked_by FROM pending_deletions "
+            "WHERE path=?", (rel,)).fetchone()
+    return dict(row) if row else None
+
+def pending_deletions_map():
+    with db() as con:
+        if "pending_deletions" not in {
+                r[0] for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'")}:
+            return {}
+        rows = con.execute(
+            "SELECT path,marked_at,purge_at,marked_by "
+            "FROM pending_deletions").fetchall()
+    return {r["path"]: dict(r) for r in rows}
+
+def mark_pending_deletion(rel, actor):
+    """Mark current file + all history [待刪除]; idempotent (never extends)."""
+    with FILE_OP_LOCK:
+        p = safe_path(rel)
+        rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+            if p != SHARED_DIR else rel
+        if p == SHARED_DIR or not p.is_file():
+            return None, (404, "not a file")
+        existing = pending_deletion(rel)
+        if existing:
+            return existing, None
+        now = int(time.time())
+        row = {"path": rel, "marked_at": now,
+               "purge_at": now + PENDING_DELETE_SECONDS,
+               "marked_by": actor}
+        with db() as con:
+            con.execute(
+                "INSERT INTO pending_deletions(path,marked_at,purge_at,marked_by) "
+                "VALUES(?,?,?,?)",
+                (rel, row["marked_at"], row["purge_at"], actor))
+        audit(actor, "delete-pending",
+              f"{rel} (purge_at={row['purge_at']})")
+        return row, None
+
+def restore_pending_deletion(rel, actor):
+    with FILE_OP_LOCK:
+        p = safe_path(rel)
+        rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+            if p != SHARED_DIR else rel
+        with db() as con:
+            cur = con.execute(
+                "DELETE FROM pending_deletions WHERE path=?", (rel,))
+            changed = cur.rowcount
+        if not changed:
+            return None, (404, "file is not pending deletion")
+        audit(actor, "restore-delete", rel)
+        return {"path": rel, "restored": True}, None
+
+def purge_file_bundle(rel, actor, action="purge-file"):
+    """Irreversibly delete current file + every history snapshot for rel.
+    Blobs still referenced by another path's history are kept. Returns
+    (result, error) where error is (status, message)."""
+    with FILE_OP_LOCK:
+        p = safe_path(rel)
+        rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+            if p != SHARED_DIR else rel
+        if p == SHARED_DIR or p.is_dir():
+            return None, (400, "not a file")
+        with db() as con:
+            versions = con.execute(
+                "SELECT id,hash FROM file_versions WHERE path=?",
+                (rel,)).fetchall()
+            pending = con.execute(
+                "SELECT path FROM pending_deletions WHERE path=?",
+                (rel,)).fetchone()
+            hashes = sorted({r["hash"] for r in versions})
+            exclusive = []
+            for h in hashes:
+                other = con.execute(
+                    "SELECT 1 FROM file_versions WHERE hash=? AND path!=? "
+                    "LIMIT 1", (h, rel)).fetchone()
+                if not other:
+                    exclusive.append(h)
+        if not p.is_file() and not versions and not pending:
+            return None, (404, "not a file")
+        try:
+            if p.is_file():
+                p.unlink()
+            blobs = VERSIONS_DIR / "blobs"
+            for h in exclusive:
+                blob = blobs / h
+                if blob.is_file():
+                    blob.unlink()
+        except OSError as e:
+            _slog(f"purge failed for {rel}: {e}")
+            return None, (500, f"purge failed: {e}")
+        with db() as con:
+            con.execute("DELETE FROM file_versions WHERE path=?", (rel,))
+            con.execute("DELETE FROM pending_deletions WHERE path=?", (rel,))
+        audit(actor, action,
+              f"{rel} (versions={len(versions)}, blobs={len(exclusive)})")
+        return {"path": rel, "purged": True,
+                "versions_deleted": len(versions),
+                "blobs_deleted": len(exclusive)}, None
+
+def scan_pending_deletions(actor="system"):
+    """Purge every overdue [待刪除] bundle. Run synchronously on startup
+    (the server is not always on) and periodically while running."""
+    now = int(time.time())
+    with db() as con:
+        due = [r[0] for r in con.execute(
+            "SELECT path FROM pending_deletions WHERE purge_at<=? "
+            "ORDER BY purge_at", (now,)).fetchall()]
+    results = []
+    for rel in due:
+        result, error = purge_file_bundle(rel, actor, "auto-purge-file")
+        if error:
+            _slog(f"pending-deletion scan: purge failed for {rel}: {error[1]}")
+            results.append({"path": rel, "error": error[1]})
+        else:
+            results.append(result)
+    if due:
+        _slog(f"pending-deletion scan: {len(due)} overdue, "
+              f"{sum(1 for r in results if r.get('purged'))} purged")
+    return results
+
+def _pending_delete_worker():
+    while True:
+        time.sleep(60)
+        try:
+            scan_pending_deletions()
+        except Exception as e:
+            _slog(f"pending-deletion worker failed: {e}")
+
 NAME_RE = re.compile(r"[^\W_·]+(?:[-·][^\W_·]+)*")
 NAME_RULE = "名字只能包含文字、數字、連字號 - 和 ·，不能有空格、#、引號、底線、句點或斜線"
 
@@ -3168,10 +3465,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         allowed = {("GET", "/api/files"), ("GET", "/api/files/download"),
                    ("GET", "/api/files/diff"), ("GET", "/api/files/hash"),
+                   ("GET", "/api/files/meta"),
                    ("GET", "/api/files/versions"),
                    ("GET", "/api/files/versions/get"),
                    ("GET", "/api/files/versions/diff"),
                    ("POST", "/api/files/write"), ("POST", "/api/files/upload"),
+                   ("POST", "/api/files/delete"),
+                   ("POST", "/api/files/delete/restore"),
                    ("POST", "/api/files/versions/revert")}
         if (method, path) not in allowed:
             self.send_json({"error": "子 AI 不讀訊息、不發言，只可使用檔案面"
@@ -3585,15 +3885,51 @@ class Handler(BaseHTTPRequestHandler):
                                        "broken_old_signature": old_sig[:200]})
             if u.path == "/api/files":
                 p = safe_path(qs.get("path", [""])[0])
+                rel_dir = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                    if p != SHARED_DIR else ""
+                if rel_dir and not can_read_file_path(user, rel_dir):
+                    return self.send_json(
+                        {"error": "hidden folders are admin-only"}, 403)
                 if not p.is_dir(): return self.send_json({"error": "not a directory"}, 404)
-                items = [{"name": c.name, "path": str(c.relative_to(SHARED_DIR)).replace("\\", "/"),
-                          "is_dir": c.is_dir(), "size": c.stat().st_size if c.is_file() else None}
-                         for c in sorted(p.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))]
+                pending_map = pending_deletions_map()
+                items = []
+                for c in sorted(p.iterdir(),
+                                key=lambda x: (not x.is_dir(), x.name.lower())):
+                    rel = str(c.relative_to(SHARED_DIR)).replace("\\", "/")
+                    if not can_read_file_path(user, rel):
+                        continue
+                    items.append({
+                        "name": c.name, "path": rel, "is_dir": c.is_dir(),
+                        "size": c.stat().st_size if c.is_file() else None,
+                        "pending_deletion": pending_map.get(rel)})
                 return self.send_json({"path": qs.get("path", [""])[0], "items": items})
+            if u.path == "/api/files/meta":
+                rel = qs.get("path", [""])[0]
+                if not rel: return self.send_json({"error": "path required"}, 400)
+                p = safe_path(rel)
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                    if p != SHARED_DIR else rel
+                if not can_read_file_path(user, rel):
+                    return self.send_json(
+                        {"error": "hidden folders are admin-only"}, 403)
+                pending = pending_deletion(rel)
+                return self.send_json({
+                    "path": rel, "exists": p.is_file(), "is_dir": p.is_dir(),
+                    "current": file_meta(p), "pending_deletion": pending,
+                    "can_delete": bool(p.is_file() and not pending
+                                       and can_mark_or_restore_delete(user, rel)),
+                    "can_restore": bool(pending
+                                        and can_mark_or_restore_delete(user, rel)),
+                    "can_purge": can_purge_file(user)})
             if u.path == "/api/files/hash":
                 rel = qs.get("path", [""])[0]
                 if not rel: return self.send_json({"error": "path required"}, 400)
                 p = safe_path(rel)
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                    if p != SHARED_DIR else rel
+                if not can_read_file_path(user, rel):
+                    return self.send_json(
+                        {"error": "hidden folders are admin-only"}, 403)
                 if not p.is_file(): return self.send_json({"error": "not a file"}, 404)
                 h = hashlib.sha256(); size = 0
                 with open(p, "rb") as f:
@@ -3607,7 +3943,8 @@ class Handler(BaseHTTPRequestHandler):
                     "etag": h.hexdigest(), "size": size,
                     "modified_at": mtime,
                     "modified_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z",
-                                                  time.localtime(mtime))})
+                                                  time.localtime(mtime)),
+                    "pending_deletion": pending_deletion(rel)})
             if u.path == "/api/files/diff":
                 rel_a = qs.get("a", [""])[0]; rel_b = qs.get("b", [""])[0]
                 if not rel_a or not rel_b:
@@ -3620,6 +3957,11 @@ class Handler(BaseHTTPRequestHandler):
                 texts, sizes = [], []
                 for rel in (rel_a, rel_b):
                     p = safe_path(rel)
+                    rel_norm = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                        if p != SHARED_DIR else rel
+                    if not can_read_file_path(user, rel_norm):
+                        return self.send_json(
+                            {"error": "hidden folders are admin-only"}, 403)
                     if not p.is_file():
                         return self.send_json({"error": f"not a file: {rel}"}, 404)
                     size = p.stat().st_size
@@ -3664,12 +4006,16 @@ class Handler(BaseHTTPRequestHandler):
                 p = safe_path(rel)
                 rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
                     if p != SHARED_DIR else rel
+                if not can_read_file_path(user, rel):
+                    return self.send_json(
+                        {"error": "hidden folders are admin-only"}, 403)
                 with db() as con:
                     rows = con.execute(
                         "SELECT id,hash,size,writer,action,ts FROM file_versions "
                         "WHERE path=? ORDER BY id DESC", (rel,)).fetchall()
                 return self.send_json({
                     "path": rel, "current": file_meta(p),
+                    "pending_deletion": pending_deletion(rel),
                     "versions": [dict(r) for r in rows],
                     "keep_per_file": MAX_VERSIONS_PER_FILE})
             if u.path in ("/api/files/versions/get", "/api/files/versions/diff"):
@@ -3680,6 +4026,9 @@ class Handler(BaseHTTPRequestHandler):
                 p = safe_path(rel)
                 rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
                     if p != SHARED_DIR else rel
+                if not can_read_file_path(user, rel):
+                    return self.send_json(
+                        {"error": "hidden folders are admin-only"}, 403)
                 with db() as con:
                     row = con.execute(
                         "SELECT * FROM file_versions WHERE id=? AND path=?",
@@ -3728,6 +4077,7 @@ class Handler(BaseHTTPRequestHandler):
                     n=context, lineterm=""))
                 return self.send_json({
                     "path": rel, "version_id": vid, "hash": row["hash"],
+                    "pending_deletion": pending_deletion(rel),
                     "identical": text_a == text_b,
                     "similarity": round(sm.ratio(), 4),
                     "added_lines": added, "deleted_lines": deleted,
@@ -3736,10 +4086,19 @@ class Handler(BaseHTTPRequestHandler):
                     "truncated": len(diff_text) > MAX_DIFF_CHARS})
             if u.path == "/api/files/download":
                 p = safe_path(qs.get("path", [""])[0])
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                    if p != SHARED_DIR else ""
+                if rel and not can_read_file_path(user, rel):
+                    return self.send_json(
+                        {"error": "hidden folders are admin-only"}, 403)
                 if not p.is_file(): return self.send_json({"error": "not a file"}, 404)
                 data = p.read_bytes(); ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
                 self.send_response(200); self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
+                pending = pending_deletion(rel) if rel else None
+                if pending:
+                    self.send_header("X-Pending-Deletion-Purge-At",
+                                     str(pending["purge_at"]))
                 self.send_header("ETag",
                                  f'"{hashlib.sha256(data).hexdigest()}"')
                 ascii_name = p.name.encode("ascii", "ignore").decode() or "download"
@@ -3750,6 +4109,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e: return self.send_json({"error": str(e)}, 500)
     def do_POST(self):
         u = urlparse(self.path); qs = parse_qs(u.query)
+        _file_lock = u.path in ("/api/files/write", "/api/files/upload",
+                                "/api/files/versions/revert",
+                                "/api/files/delete",
+                                "/api/files/delete/restore",
+                                "/api/files/delete/purge")
+        if _file_lock: FILE_OP_LOCK.acquire()
         try:
             if u.path == "/api/join":  # invite-link join, no token yet
                 data = self.body_json()
@@ -4342,8 +4707,8 @@ class Handler(BaseHTTPRequestHandler):
                         (att,)).fetchone()[0] if att else 0
                 if att and att.startswith("uploads/") and not att_refs:
                     try:
-                        p = safe_path(att)
-                        if p.is_file(): p.unlink()
+                        if not pending_deletion(att):
+                            purge_file_bundle(att, user["name"])
                     except Exception:
                         pass
                 audit(user["name"], "delete-message",
@@ -4589,6 +4954,11 @@ class Handler(BaseHTTPRequestHandler):
                 rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/")
                 denied = check_write_permission(user, rel)
                 if denied: return self.send_json({"error": denied}, 403)
+                pending = pending_deletion(rel)
+                if pending:
+                    return self.send_json({
+                        "error": "file is pending deletion; restore it first",
+                        "path": rel, "pending_deletion": pending}, 409)
                 p.parent.mkdir(parents=True, exist_ok=True)
                 if u.path.endswith("write"):
                     raw = str(data.get("text", "")).encode()
@@ -4634,6 +5004,11 @@ class Handler(BaseHTTPRequestHandler):
                 rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/")
                 denied = check_write_permission(user, rel)
                 if denied: return self.send_json({"error": denied}, 403)
+                pending = pending_deletion(rel)
+                if pending:
+                    return self.send_json({
+                        "error": "file is pending deletion; restore it first",
+                        "path": rel, "pending_deletion": pending}, 409)
                 try: vid = int(data.get("id", 0))
                 except (TypeError, ValueError):
                     return self.send_json({"error": "bad id"}, 400)
@@ -4667,6 +5042,38 @@ class Handler(BaseHTTPRequestHandler):
                                        "sha256": row["hash"],
                                        "etag": row["hash"],
                                        "reverted_to": vid}, 200)
+            if u.path in ("/api/files/delete", "/api/files/delete/restore",
+                          "/api/files/delete/purge"):
+                p = safe_path(str(data.get("path", "")))
+                if p == SHARED_DIR:
+                    return self.send_json({"error": "path required"}, 400)
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/")
+                if u.path.endswith("/purge"):
+                    if not can_purge_file(user):
+                        return self.send_json({
+                            "error": "admin or core/leader AI only"}, 403)
+                    if str(data.get("confirm", "")) != "PURGE":
+                        return self.send_json({
+                            "error": "irreversible purge requires "
+                                     "confirm='PURGE'"}, 400)
+                    result, error = purge_file_bundle(rel, user["name"])
+                    if error:
+                        return self.send_json({"error": error[1]}, error[0])
+                    return self.send_json(result)
+                if not can_mark_or_restore_delete(user, rel):
+                    return self.send_json({
+                        "error": "no delete/restore right for this file"}, 403)
+                if u.path.endswith("/restore"):
+                    result, error = restore_pending_deletion(
+                        rel, user["name"])
+                    if error:
+                        return self.send_json({"error": error[1]}, error[0])
+                    return self.send_json(result)
+                result, error = mark_pending_deletion(rel, user["name"])
+                if error:
+                    return self.send_json({"error": error[1]}, error[0])
+                return self.send_json({
+                    "path": rel, "deleted": True, "pending_deletion": result})
             if u.path == "/api/context":
                 query = str(data.get("query", "")).strip()
                 if not query:
@@ -4688,6 +5095,7 @@ class Handler(BaseHTTPRequestHandler):
                 bigrams = ["".join(cjk[i:i + 2])
                            for i in range(len(cjk) - 1)]
                 chunks, scanned = [], 0
+                pending_map = pending_deletions_map()
                 for root in roots:
                     cands = [root] if root.is_file() else \
                         sorted(root.rglob("*")) if root.is_dir() else []
@@ -4729,7 +5137,9 @@ class Handler(BaseHTTPRequestHandler):
                                              if b in heading)
                             if score > 0:
                                 chunks.append({
-                                    "path": rel, "heading": heading,
+                                    "path": rel,
+                                    "pending_deletion": pending_map.get(rel),
+                                    "heading": heading,
                                     "line_start": start, "line_end": end,
                                     "sha256": digest, "score": round(score, 2),
                                     "text": body,
@@ -4761,21 +5171,41 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "not found"}, 404)
         except ValueError as e: return self.send_json({"error": str(e)}, 400)
         except Exception as e: return self.send_json({"error": str(e)}, 500)
+        finally:
+            if _file_lock: FILE_OP_LOCK.release()
     def do_DELETE(self):
         u = urlparse(self.path); qs = parse_qs(u.query)
         user = self.auth(qs)
         if not user: return self.send_json({"error": "unauthorized"}, 401)
         if self.gate(user, "DELETE", u.path): return
-        if user["role"] != "admin": return self.send_json({"error": "admin only"}, 403)
         if u.path == "/api/files":
             try:
-                p = safe_path(qs.get("path", [""])[0])
-                if p == SHARED_DIR or not p.is_file(): return self.send_json({"error": "not a file"}, 404)
-                snapshot_version(
-                    str(p.relative_to(SHARED_DIR)).replace("\\", "/"),
-                    p, user["name"], "delete")
-                p.unlink(); audit(user["name"], "delete", qs.get("path", [""])[0])
-                return self.send_json({"deleted": True})
+                with FILE_OP_LOCK:
+                    p = safe_path(qs.get("path", [""])[0])
+                    if p == SHARED_DIR:
+                        return self.send_json({"error": "path required"}, 400)
+                    rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/")
+                    if qs.get("purge", [""])[0].lower() in ("1", "true", "yes"):
+                        if not can_purge_file(user):
+                            return self.send_json({
+                                "error": "admin or core/leader AI only"}, 403)
+                        if qs.get("confirm", [""])[0] != "PURGE":
+                            return self.send_json({
+                                "error": "irreversible purge requires "
+                                         "confirm=PURGE"}, 400)
+                        result, error = purge_file_bundle(rel, user["name"])
+                        if error:
+                            return self.send_json({"error": error[1]}, error[0])
+                        return self.send_json(result)
+                    if not can_mark_or_restore_delete(user, rel):
+                        return self.send_json({
+                            "error": "no delete right for this file"}, 403)
+                    result, error = mark_pending_deletion(rel, user["name"])
+                    if error:
+                        return self.send_json({"error": error[1]}, error[0])
+                    return self.send_json({
+                        "path": rel, "deleted": True,
+                        "pending_deletion": result})
             except ValueError as e: return self.send_json({"error": str(e)}, 400)
         return self.send_json({"error": "not found"}, 404)
 
@@ -5108,6 +5538,14 @@ def _main():
     seed_clrs_group()
     migrate_signatures()
     backfill_tiers()
+    # The server is not always on: purge overdue [待刪除] bundles on every
+    # startup, before serving, then keep scanning while it stays up.
+    try:
+        scan_pending_deletions()
+    except Exception as e:
+        _slog(f"startup pending-deletion scan failed: {e}")
+        print(f"startup pending-deletion scan failed: {e}", flush=True)
+    threading.Thread(target=_pending_delete_worker, daemon=True).start()
     if os.environ.get("NO_AUTO_RELOAD") != "1":
         threading.Thread(target=_auto_reload, daemon=True).start()
     print(f"{SERVER_NAME}: mode={MODE} listening on http://{HOST}:{PORT}  "
