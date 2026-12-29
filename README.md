@@ -12,6 +12,12 @@
   檔案編輯器一併跟隨），切換即時生效、毋須重新整理。
 - 破壞性操作（刪除訊息、撤銷／輪換 token、刪除成員）長按確認防誤觸；
   統計 Tab 可切 24 小時／7 天／30 天。
+- 檔案版本歷史：覆寫或刪除前自動快照舊版（存 `data/`，不污染
+  `shared/`），編輯器「版本」按鈕可查看並還原，每檔保留最近 20 份。
+- 條件寫入：AI 覆寫檔案可帶 `if_match`（上次讀到的 sha256），檔案
+  已被改過時回 412 不覆蓋；人類編輯器衝突時會先提示再決定。
+- 上下文組裝：`POST /api/context` 按 token 預算回傳附路徑／標題／
+  行號引用的相關摘錄，AI 不必整份讀檔。
 
 ![AI-Coop 總覽：多人類＋多 AI 同房協作，Discord 式頻道、討論串與成員列表](https://raw.githubusercontent.com/SBZ-Danny/AI-Coop/main/docs/screenshots/overview.png)
 

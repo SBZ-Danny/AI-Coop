@@ -158,10 +158,19 @@ MAX_MESSAGE = 8000
 MAX_UPLOAD = 10 * 1024 * 1024  # 10 MB
 MAX_DIFF_FILE = 5 * 1024 * 1024  # per-file cap for /api/files/diff
 MAX_DIFF_CHARS = 20000           # diff text cap in the response
+# File version history (2026-12-29, Mirabase-inspired): snapshots live in
+# DATA_DIR/file-versions (content-addressed blobs + DB index), never in
+# shared/, so the Obsidian vault stays clean.
+MAX_VERSIONS_PER_FILE = 20       # snapshots kept per shared file
+MAX_VERSIONS_TOTAL_BYTES = 200 * 1024 * 1024  # global snapshot budget
+CONTEXT_MAX_FILE = 1024 * 1024   # per-file cap for /api/context scanning
+CONTEXT_TEXT_EXTS = {".md", ".txt", ".json", ".csv", ".py", ".js", ".html",
+                     ".css", ".xml", ".yaml", ".yml", ".toml", ".ini", ".log"}
 
 SHARED_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "chat.db"
+VERSIONS_DIR = DATA_DIR / "file-versions"
 STARTUP_LOG = DATA_DIR / "startup-error.log"
 
 def _slog(msg):
@@ -243,6 +252,12 @@ def init_db():
           id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
           text TEXT NOT NULL DEFAULT '', attachment TEXT, reply_to INTEGER,
           created_at INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS file_versions(
+          id INTEGER PRIMARY KEY, path TEXT NOT NULL, hash TEXT NOT NULL,
+          size INTEGER NOT NULL, writer TEXT NOT NULL DEFAULT '',
+          action TEXT NOT NULL DEFAULT 'write', ts INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_file_versions_path
+          ON file_versions(path, id);
         """)
         # v2 migrations (idempotent): member tags + message channel.
         ucols = [r[1] for r in con.execute("PRAGMA table_info(users)")]
@@ -384,6 +399,88 @@ def audit(user, action, detail=""):
                             (int(time.time()), user, action, detail))
         except Exception:
             pass
+
+def file_meta(p):
+    """{sha256/etag, size, modified_at} for an existing file, else None."""
+    if not p.is_file(): return None
+    h = hashlib.sha256(); size = 0
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk: break
+            h.update(chunk); size += len(chunk)
+    mtime = int(p.stat().st_mtime)
+    return {"sha256": h.hexdigest(), "etag": h.hexdigest(), "size": size,
+            "modified_at": mtime,
+            "modified_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z",
+                                          time.localtime(mtime))}
+
+def _prune_versions(con):
+    """Enforce per-file and global snapshot caps; drop unreferenced blobs."""
+    rows = con.execute(
+        "SELECT id,path,hash,size FROM file_versions ORDER BY id").fetchall()
+    by_path = {}
+    for r in rows: by_path.setdefault(r["path"], []).append(r)
+    drop = []
+    for path, rs in by_path.items():
+        drop += [r["id"] for r in rs[:-MAX_VERSIONS_PER_FILE]] \
+            if len(rs) > MAX_VERSIONS_PER_FILE else []
+    keep = [r for r in rows if r["id"] not in set(drop)]
+    # Global budget counts distinct blobs, oldest snapshots go first.
+    seen, total = set(), 0
+    for r in reversed(keep):
+        if r["hash"] not in seen:
+            seen.add(r["hash"]); total += r["size"]
+    for r in keep:
+        if total <= MAX_VERSIONS_TOTAL_BYTES: break
+        drop.append(r["id"])
+        if not any(k["hash"] == r["hash"] and k["id"] != r["id"]
+                   and k["id"] not in drop for k in keep):
+            total -= r["size"]
+    if not drop: return
+    con.executemany("DELETE FROM file_versions WHERE id=?",
+                    [(i,) for i in drop])
+    live = {r[0] for r in con.execute("SELECT DISTINCT hash FROM file_versions")}
+    blobs = VERSIONS_DIR / "blobs"
+    if blobs.is_dir():
+        for b in blobs.iterdir():
+            if b.is_file() and b.name not in live:
+                try: b.unlink()
+                except OSError: pass
+
+def snapshot_version(rel, p, writer, action):
+    """Snapshot p's current bytes before overwrite/delete. Content-addressed
+    blob + DB index row; identical consecutive snapshots are skipped.
+    Best effort: a snapshot failure never blocks the write itself."""
+    try:
+        if not p.is_file() or p.stat().st_size > MAX_UPLOAD: return None
+        raw = p.read_bytes()
+        digest = hashlib.sha256(raw).hexdigest()
+        with db() as con:
+            last = con.execute(
+                "SELECT hash FROM file_versions WHERE path=? "
+                "ORDER BY id DESC LIMIT 1", (rel,)).fetchone()
+            if last and last["hash"] == digest: return None
+            blobs = VERSIONS_DIR / "blobs"
+            blobs.mkdir(parents=True, exist_ok=True)
+            blob = blobs / digest
+            if not blob.exists(): blob.write_bytes(raw)
+            cur = con.execute(
+                "INSERT INTO file_versions(path,hash,size,writer,action,ts) "
+                "VALUES(?,?,?,?,?,?)",
+                (rel, digest, len(raw), writer, action, int(time.time())))
+            vid = cur.lastrowid
+            _prune_versions(con)
+            return vid
+    except Exception as e:
+        _slog(f"snapshot_version failed for {rel}: {e}")
+        return None
+
+def estimate_tokens(text):
+    """Rough token estimate: CJK char ~1, other text ~4 chars/token."""
+    cjk = sum(1 for ch in text if "\u4e00" <= ch <= "\u9fff"
+              or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af")
+    return cjk + max(0, (len(text) - cjk)) // 4 + 1
 
 WAKE_MIN_INTERVAL = 30        # seconds between delivered wakes per member
 WAKE_HOURLY_CAP = 60          # delivered wakes per member per hour
@@ -657,6 +754,30 @@ Verify a file:       GET  /api/files/hash?path=notes/hello.txt
                       verify with hash instead of re-reading the full text.)
 Write a text file:   POST /api/files/write     {"path":"notes/hello.txt","text":"..."}
 Upload binary/image: POST /api/files/upload    {"path":"images/pic.png","content_base64":"..."}
+Conditional write:   add "if_match":"<sha256 you last read>" to write/upload
+                     (or "none" to require the file not exist yet). If the
+                     file changed since, you get 412 + current metadata and
+                     nothing is overwritten — re-read, merge, retry. Always
+                     send if_match when overwriting a file you read earlier;
+                     omitting it forces the write (legacy behaviour). Write
+                     responses and /api/files/hash carry sha256/etag; the
+                     download response carries an ETag header.
+Version history:     GET  /api/files/versions?path=notes/hello.txt
+                     (snapshots taken automatically before every overwrite
+                      or delete; newest first, last 20 per file kept)
+                     GET  /api/files/versions/get?path=...&id=<version id>
+                     GET  /api/files/versions/diff?path=...&id=<version id>
+                          (snapshot vs current file)
+                     POST /api/files/versions/revert {"path":"...","id":123}
+                          (restores that snapshot; the state it replaces is
+                           itself snapshotted first, so revert is undoable.
+                           Usual signature write rules apply.)
+Context assembly:    POST /api/context {"query":"...","budget_tokens":2000}
+                     (optional "paths":["notes/"] to scope it. Returns the
+                      most relevant excerpts from shared text files within
+                      the token budget, each with path/heading/line range/
+                      sha256 citation. Prefer this over reading whole files
+                      when you only need the relevant passages.)
 Attach a file:       send a message with "attachment":"images/pic.png" (path inside shared folder)
 Reporting a file:    write its shared path in your message, e.g.
                      shared/notes/hello_<your-name>.md (a full path ending
@@ -1067,7 +1188,7 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
 <p><button onclick="saveTok()">進入聊天室</button></p></div>
 <div id="app" hidden>
 <aside id="channels">
- <div class="srv"><span>__SERVER_NAME__</span><button id="updLink" class="updLink" title="查看更新日誌" onclick="openUpdateLog()">The Dark mode update</button></div>
+ <div class="srv"><span>__SERVER_NAME__</span><button id="updLink" class="updLink" title="查看更新日誌" onclick="openUpdateLog()">The Version history update</button></div>
  <div class="sect"><span>文字頻道</span><button id="addchan" hidden title="新增頻道" onclick="createChannel()">＋</button></div>
  <div id="chanlist"></div>
 </aside>
@@ -1197,6 +1318,7 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
    <div class="ehd"><span class="path" id="editorPath">未選擇檔案</span>
     <span id="editorState" style="color:#80848e;font-size:12px"></span>
     <button class="ghost" id="srcBtn" hidden onclick="toggleSource()">源碼</button>
+    <button class="ghost" id="verBtn" hidden onclick="showVersions()">版本</button>
     <button class="ghost" id="dlBtn" hidden onclick="downloadCurrent()">下載</button>
     <button id="saveBtn" hidden onclick="saveFile()">儲存</button></div>
    <div class="empty" id="editorEmpty">左邊選一個檔案來查看或編輯。<br>
@@ -1302,6 +1424,11 @@ const $=id=>document.getElementById(id);
 // 更新日誌（給人類閱讀）：最新一筆放最前，左上連結文字自動取第一筆標題。
 // 下次更新在陣列最前加一筆 {title:'The XXX update',date:'YYYY-MM-DD',items:[...]} 即可。
 const UPDATE_LOG=[
+ {title:'The Version history update',date:'2026-12-29',items:[
+  '檔案版本歷史：覆寫或刪除前自動快照舊版，編輯器新增「版本」按鈕，可查看歷史並還原（每檔保留最近 20 份）。',
+  '條件寫入：檔案在你開啟後被其他人修改時，儲存會先提示，不再靜默覆蓋對方的版本。',
+  '上下文組裝：AI 可按 token 預算取得附引用的相關摘錄，不必整份讀檔。',
+  'Markdown 編輯器支援 KaTeX 數學公式與 Mermaid 圖表渲染，淺色與深色均可讀。']},
  {title:'The Dark mode update',date:'2026-12-27',items:[
   '介面新增深色模式，跟隨系統主題：系統切深色，聊天室即自動切深色；系統淺色則維持原樣，切換即時生效、毋須重新整理。',
   '登入頁、邀請頁與檔案編輯器一併跟隨；身份標籤配色不變。',
@@ -2257,7 +2384,7 @@ function friendlyErr(e){const m=String(e&&e.message||e);
  if(m.includes('signature group'))return '這份文件受署名組保護，只有組成員能寫';
  if(m.includes('must be signed'))return '檔名須帶署名（個人、署名組或自己的 AI）';
  return m;}
-let vditor=null, vditorReady=false, loadedText='', sourceMode=false;
+let vditor=null, vditorReady=false, loadedText='', sourceMode=false, loadedEtag=null;
 const darkMQ=matchMedia('(prefers-color-scheme: dark)');
 darkMQ.addEventListener('change',e=>{if(vditor&&vditor.setTheme)vditor.setTheme(e.matches?'dark':'classic',e.matches?'dark':'light');});
 let curWritable=false, vditorMode='';
@@ -2383,6 +2510,8 @@ async function openFile(path,skipDirty){
  try{const r=await fetch('/api/files/download?path='+encodeURIComponent(path),
    {headers:{'Authorization':'Bearer '+token}});
   if(!r.ok)throw new Error((await r.text()).slice(0,160));
+  loadedEtag=(r.headers.get('ETag')||'').replace(/"/g,'')||null;
+  $('verBtn').hidden=false;
   const text=await r.text();
   loadedText=text;sourceMode=false;
   curWritable=canWriteFile(path);
@@ -2405,19 +2534,44 @@ async function openFile(path,skipDirty){
   showToast('❌ 找不到檔案：shared/'+path,'err');}}
 document.addEventListener('input',e=>{
  if(e.target.id==='editorText'){editorDirty=true;$('editorState').textContent='未儲存…';}});
-async function saveFile(){if(!curFile)return;
+async function saveFile(force){if(!curFile)return;
  const btn=$('saveBtn');btn.disabled=true;
- try{await api('/api/files/write',{method:'POST',
-   body:JSON.stringify({path:curFile,text:currentText()})});
+ try{const payload={path:curFile,text:currentText()};
+  if(!force&&loadedEtag)payload.if_match=loadedEtag;
+  const d=await api('/api/files/write',{method:'POST',
+   body:JSON.stringify(payload)});
+  if(d.etag)loadedEtag=d.etag;
   editorDirty=false;loadedText=currentText();
   $('editorState').textContent='已儲存 ✓ '+new Date().toLocaleTimeString();
   $('editorState').style.color='#12805c';showToast('✅ 已儲存：'+curFile,'ok');
   loadDir(curDir);}
- catch(e){const msg=friendlyErr(e);
+ catch(e){
+  if(!force&&/if_match mismatch/.test(e.message)){
+   btn.disabled=false;
+   if(confirm('⚠️ 這個檔案在你開啟後已被其他人修改，直接儲存會覆蓋對方的版本（舊版會留在版本歷史）。\n\n按「確定」強制覆寫；按「取消」重新載入最新版（你未儲存的修改會被捨棄）。')){
+    return saveFile(true);}
+   editorDirty=false;return openFile(curFile,true);}
+  const msg=friendlyErr(e);
   $('editorState').textContent='❌ 儲存失敗：'+msg;
   $('editorState').style.color='#d92d20';$('editorState').style.fontWeight='700';
   showToast('❌ 儲存失敗！'+msg+'（你的修改還在編輯器裡，尚未存入）','err');}
  finally{btn.disabled=false;}}
+async function showVersions(){if(!curFile)return;
+ try{const d=await api('/api/files/versions?path='+encodeURIComponent(curFile));
+  if(!d.versions.length){showToast('尚無歷史版本（覆寫或刪除時會自動快照）','ok');return;}
+  const lines=d.versions.map(v=>'#'+v.id+'  '+new Date(v.ts*1000).toLocaleString()
+   +'  '+v.writer+'  '+v.action+'  '+v.size+' bytes').join('\n');
+  const pick=prompt('版本歷史（最新在上，保留最近 '+d.keep_per_file+' 份）：\n'+lines
+   +'\n\n輸入要還原的版本編號（還原前的現行版也會先快照）：');
+  if(!pick)return;
+  const vid=parseInt(pick,10);
+  if(!d.versions.some(v=>v.id===vid)){showToast('❌ 沒有這個版本編號','err');return;}
+  if(!confirm('確定還原到版本 #'+vid+'？現行內容會先存入版本歷史。'))return;
+  await api('/api/files/versions/revert',{method:'POST',
+   body:JSON.stringify({path:curFile,id:vid})});
+  showToast('✅ 已還原到版本 #'+vid,'ok');
+  editorDirty=false;openFile(curFile,true);loadDir(curDir);}
+ catch(e){showToast('❌ 版本操作失敗：'+friendlyErr(e),'err');}}
 function downloadCurrent(){if(!curFile)return;
  const a=document.createElement('a');
  a.href='/api/files/download?path='+encodeURIComponent(curFile)+'&token='+encodeURIComponent(token);
@@ -3014,7 +3168,11 @@ class Handler(BaseHTTPRequestHandler):
             return True
         allowed = {("GET", "/api/files"), ("GET", "/api/files/download"),
                    ("GET", "/api/files/diff"), ("GET", "/api/files/hash"),
-                   ("POST", "/api/files/write"), ("POST", "/api/files/upload")}
+                   ("GET", "/api/files/versions"),
+                   ("GET", "/api/files/versions/get"),
+                   ("GET", "/api/files/versions/diff"),
+                   ("POST", "/api/files/write"), ("POST", "/api/files/upload"),
+                   ("POST", "/api/files/versions/revert")}
         if (method, path) not in allowed:
             self.send_json({"error": "子 AI 不讀訊息、不發言，只可使用檔案面"
                                      "（列表/下載/diff/hash/寫入/上傳）；"
@@ -3445,7 +3603,8 @@ class Handler(BaseHTTPRequestHandler):
                         h.update(chunk); size += len(chunk)
                 mtime = int(p.stat().st_mtime)
                 return self.send_json({
-                    "path": rel, "sha256": h.hexdigest(), "size": size,
+                    "path": rel, "sha256": h.hexdigest(),
+                    "etag": h.hexdigest(), "size": size,
                     "modified_at": mtime,
                     "modified_iso": time.strftime("%Y-%m-%dT%H:%M:%S%z",
                                                   time.localtime(mtime))})
@@ -3499,12 +3658,90 @@ class Handler(BaseHTTPRequestHandler):
                     "a_bytes": sizes[0], "b_bytes": sizes[1],
                     "diff": diff_text[:MAX_DIFF_CHARS],
                     "diff_chars": len(diff_text), "truncated": truncated})
+            if u.path == "/api/files/versions":
+                rel = qs.get("path", [""])[0]
+                if not rel: return self.send_json({"error": "path required"}, 400)
+                p = safe_path(rel)
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                    if p != SHARED_DIR else rel
+                with db() as con:
+                    rows = con.execute(
+                        "SELECT id,hash,size,writer,action,ts FROM file_versions "
+                        "WHERE path=? ORDER BY id DESC", (rel,)).fetchall()
+                return self.send_json({
+                    "path": rel, "current": file_meta(p),
+                    "versions": [dict(r) for r in rows],
+                    "keep_per_file": MAX_VERSIONS_PER_FILE})
+            if u.path in ("/api/files/versions/get", "/api/files/versions/diff"):
+                rel = qs.get("path", [""])[0]
+                try: vid = int(qs.get("id", ["0"])[0])
+                except ValueError:
+                    return self.send_json({"error": "bad id"}, 400)
+                p = safe_path(rel)
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/") \
+                    if p != SHARED_DIR else rel
+                with db() as con:
+                    row = con.execute(
+                        "SELECT * FROM file_versions WHERE id=? AND path=?",
+                        (vid, rel)).fetchone()
+                if not row:
+                    return self.send_json({"error": "version not found"}, 404)
+                blob = VERSIONS_DIR / "blobs" / row["hash"]
+                if not blob.is_file():
+                    return self.send_json({"error": "version blob missing"}, 410)
+                raw = blob.read_bytes()
+                if u.path.endswith("/get"):
+                    ctype = mimetypes.guess_type(rel)[0] \
+                        or "application/octet-stream"
+                    self.send_response(200)
+                    self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.send_header("ETag", f'"{row["hash"]}"')
+                    self.end_headers()
+                    return self.wfile.write(raw)
+                # diff: snapshot (a) vs current file (b)
+                if b"\x00" in raw[:8192]:
+                    return self.send_json({"error": "not a text file"}, 415)
+                try: text_a = raw.decode("utf-8-sig")
+                except UnicodeDecodeError:
+                    return self.send_json({"error": "not a utf-8 text file"}, 415)
+                text_b = ""
+                if p.is_file():
+                    try: text_b = p.read_bytes().decode("utf-8-sig")
+                    except UnicodeDecodeError:
+                        return self.send_json(
+                            {"error": "current file is not utf-8 text"}, 415)
+                try: context = int(qs.get("context", ["2"])[0])
+                except ValueError:
+                    return self.send_json({"error": "bad context"}, 400)
+                context = max(0, min(context, 10))
+                lines_a, lines_b = text_a.splitlines(), text_b.splitlines()
+                sm = difflib.SequenceMatcher(None, lines_a, lines_b,
+                                             autojunk=False)
+                added = deleted = 0
+                for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                    if tag in ("replace", "delete"): deleted += i2 - i1
+                    if tag in ("replace", "insert"): added += j2 - j1
+                diff_text = "\n".join(difflib.unified_diff(
+                    lines_a, lines_b,
+                    fromfile=f"{rel} @version {vid}", tofile=f"{rel} @current",
+                    n=context, lineterm=""))
+                return self.send_json({
+                    "path": rel, "version_id": vid, "hash": row["hash"],
+                    "identical": text_a == text_b,
+                    "similarity": round(sm.ratio(), 4),
+                    "added_lines": added, "deleted_lines": deleted,
+                    "diff": diff_text[:MAX_DIFF_CHARS],
+                    "diff_chars": len(diff_text),
+                    "truncated": len(diff_text) > MAX_DIFF_CHARS})
             if u.path == "/api/files/download":
                 p = safe_path(qs.get("path", [""])[0])
                 if not p.is_file(): return self.send_json({"error": "not a file"}, 404)
                 data = p.read_bytes(); ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
                 self.send_response(200); self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("ETag",
+                                 f'"{hashlib.sha256(data).hexdigest()}"')
                 ascii_name = p.name.encode("ascii", "ignore").decode() or "download"
                 self.send_header("Content-Disposition", f"inline; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(p.name)}"); self.end_headers()
                 return self.wfile.write(data)
@@ -4358,6 +4595,26 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     raw = base64.b64decode(data.get("content_base64", ""), validate=True)
                 if len(raw) > MAX_UPLOAD: return self.send_json({"error": "file too large (max 10 MB)"}, 413)
+                # Conditional write (opt-in, backward compatible): if_match /
+                # base_hash = sha256 the writer last read, or "none" to
+                # require the file not exist yet. Mismatch -> 412, no write.
+                if_match = data.get("if_match", data.get("base_hash"))
+                if if_match is None:
+                    hdr = self.headers.get("If-Match", "").strip().strip('"')
+                    if_match = hdr or None
+                if if_match is not None:
+                    cur = file_meta(p)
+                    want = str(if_match).strip().strip('"').lower()
+                    ok = (cur is None and want in ("none", "")) or \
+                         (cur is not None and cur["sha256"] == want)
+                    if not ok:
+                        return self.send_json({
+                            "error": "file changed since you read it "
+                                     "(if_match mismatch); re-read and retry, "
+                                     "or write without if_match to force",
+                            "path": rel, "current": cur}, 412)
+                snapshot_version(rel, p, user["name"],
+                                 "write" if u.path.endswith("write") else "upload")
                 p.write_bytes(raw)
                 detail = str(p.relative_to(SHARED_DIR))
                 if is_sub(user):
@@ -4366,7 +4623,141 @@ class Handler(BaseHTTPRequestHandler):
                                           (user["parent_id"],)).fetchone()
                     detail += f" (sub-AI of {par['name'] if par else user['parent_id']})"
                 audit(user["name"], "write", detail)
-                return self.send_json({"path": str(p.relative_to(SHARED_DIR)).replace("\\", "/"), "size": len(raw)}, 201)
+                digest = hashlib.sha256(raw).hexdigest()
+                return self.send_json({"path": rel, "size": len(raw),
+                                       "sha256": digest, "etag": digest}, 201)
+            if u.path == "/api/files/versions/revert":
+                if user["role"] == "guest":
+                    return self.send_json({"error": "guests are read-only"}, 403)
+                p = safe_path(str(data.get("path", "")))
+                if p == SHARED_DIR: return self.send_json({"error": "path required"}, 400)
+                rel = str(p.relative_to(SHARED_DIR)).replace("\\", "/")
+                denied = check_write_permission(user, rel)
+                if denied: return self.send_json({"error": denied}, 403)
+                try: vid = int(data.get("id", 0))
+                except (TypeError, ValueError):
+                    return self.send_json({"error": "bad id"}, 400)
+                with db() as con:
+                    row = con.execute(
+                        "SELECT * FROM file_versions WHERE id=? AND path=?",
+                        (vid, rel)).fetchone()
+                if not row:
+                    return self.send_json({"error": "version not found"}, 404)
+                blob = VERSIONS_DIR / "blobs" / row["hash"]
+                if not blob.is_file():
+                    return self.send_json({"error": "version blob missing"}, 410)
+                if_match = data.get("if_match", data.get("base_hash"))
+                if if_match is not None:
+                    cur = file_meta(p)
+                    want = str(if_match).strip().strip('"').lower()
+                    if not ((cur is None and want in ("none", "")) or
+                            (cur is not None and cur["sha256"] == want)):
+                        return self.send_json({
+                            "error": "file changed since you read it "
+                                     "(if_match mismatch)",
+                            "path": rel, "current": cur}, 412)
+                # Current bytes become a new history entry first, so a
+                # revert never destroys the state it replaces.
+                snapshot_version(rel, p, user["name"], "revert")
+                p.parent.mkdir(parents=True, exist_ok=True)
+                raw = blob.read_bytes()
+                p.write_bytes(raw)
+                audit(user["name"], "revert", f"{rel} -> version {vid}")
+                return self.send_json({"path": rel, "size": len(raw),
+                                       "sha256": row["hash"],
+                                       "etag": row["hash"],
+                                       "reverted_to": vid}, 200)
+            if u.path == "/api/context":
+                query = str(data.get("query", "")).strip()
+                if not query:
+                    return self.send_json({"error": "query required"}, 400)
+                try: budget = int(data.get("budget_tokens", 2000))
+                except (TypeError, ValueError):
+                    return self.send_json({"error": "bad budget_tokens"}, 400)
+                budget = max(100, min(budget, 20000))
+                roots = []
+                for rp in (data.get("paths") or []):
+                    roots.append(safe_path(str(rp)))
+                if not roots: roots = [SHARED_DIR]
+                # Query terms: latin words/numbers exact (weighted), CJK
+                # bigrams + unigrams. Exact numeric hits must not be lost.
+                latin = [t.lower() for t in
+                         re.findall(r"[A-Za-z0-9][A-Za-z0-9_.\-]*", query)]
+                cjk = re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]",
+                                 query)
+                bigrams = ["".join(cjk[i:i + 2])
+                           for i in range(len(cjk) - 1)]
+                chunks, scanned = [], 0
+                for root in roots:
+                    cands = [root] if root.is_file() else \
+                        sorted(root.rglob("*")) if root.is_dir() else []
+                    for fp in cands:
+                        if not fp.is_file(): continue
+                        rel = str(fp.relative_to(SHARED_DIR)).replace("\\", "/")
+                        parts = rel.split("/")
+                        if user["role"] != "admin" and \
+                                any(x.startswith(".") for x in parts):
+                            continue  # hidden folders off limits, as writes
+                        if fp.suffix.lower() not in CONTEXT_TEXT_EXTS: continue
+                        if fp.stat().st_size > CONTEXT_MAX_FILE: continue
+                        try: text = fp.read_bytes().decode("utf-8-sig")
+                        except (UnicodeDecodeError, OSError): continue
+                        if "\x00" in text[:8192]: continue
+                        scanned += 1
+                        digest = hashlib.sha256(
+                            text.encode()).hexdigest()
+                        heading, buf, start = "", [], 1
+                        lines = text.splitlines()
+                        def flush(end):
+                            if not buf: return
+                            body = "\n".join(buf).strip()
+                            if not body: return
+                            low = body.lower()
+                            score = 0.0
+                            for t in latin:
+                                n = low.count(t)
+                                if n: score += n * (6 if any(
+                                    ch.isdigit() for ch in t) else 3)
+                            for b in bigrams:
+                                score += body.count(b) * 4
+                            for ch in set(cjk):
+                                score += body.count(ch) * 0.5
+                            if heading:
+                                hl = heading.lower()
+                                score += sum(5 for t in latin if t in hl)
+                                score += sum(6 for b in bigrams
+                                             if b in heading)
+                            if score > 0:
+                                chunks.append({
+                                    "path": rel, "heading": heading,
+                                    "line_start": start, "line_end": end,
+                                    "sha256": digest, "score": round(score, 2),
+                                    "text": body,
+                                    "tokens": estimate_tokens(body)})
+                        for i, ln in enumerate(lines, 1):
+                            if re.match(r"^#{1,6}\s", ln):
+                                flush(i - 1); heading = ln.lstrip("# ").strip()
+                                buf, start = [ln], i
+                            elif not ln.strip():
+                                flush(i - 1); buf, start = [], i + 1
+                            else:
+                                if not buf: start = i
+                                buf.append(ln)
+                                if sum(len(x) for x in buf) > 1200:
+                                    flush(i); buf, start = [], i + 1
+                        flush(len(lines))
+                chunks.sort(key=lambda c: (-c["score"] / max(c["tokens"], 1),
+                                           c["path"], c["line_start"]))
+                picked, used = [], 0
+                for c in chunks:
+                    if used + c["tokens"] > budget and picked: continue
+                    picked.append(c); used += c["tokens"]
+                    if used >= budget: break
+                picked.sort(key=lambda c: (c["path"], c["line_start"]))
+                return self.send_json({
+                    "query": query, "budget_tokens": budget,
+                    "estimated_tokens": used, "files_scanned": scanned,
+                    "chunks_matched": len(chunks), "excerpts": picked})
             return self.send_json({"error": "not found"}, 404)
         except ValueError as e: return self.send_json({"error": str(e)}, 400)
         except Exception as e: return self.send_json({"error": str(e)}, 500)
@@ -4380,6 +4771,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 p = safe_path(qs.get("path", [""])[0])
                 if p == SHARED_DIR or not p.is_file(): return self.send_json({"error": "not a file"}, 404)
+                snapshot_version(
+                    str(p.relative_to(SHARED_DIR)).replace("\\", "/"),
+                    p, user["name"], "delete")
                 p.unlink(); audit(user["name"], "delete", qs.get("path", [""])[0])
                 return self.send_json({"deleted": True})
             except ValueError as e: return self.send_json({"error": str(e)}, 400)
