@@ -201,8 +201,10 @@ Caddy 本體放到位、填好域名、開路由器轉發。
 
 ## 從舊版升級
 
-停掉服務後，把新版的 `server.py`（與 `launcher.py`、`README.md`、
-`LICENSE`）覆蓋舊版同名檔案，保留你的 `config.json`、`data/` 與
+停掉服務後，把新版的 `server.py`、`launcher.py`、`README.md`、
+`LICENSE` 與整個 `static/` 資料夾覆蓋舊版同名檔案／資料夾
+（`static/` 內含 Vditor、KaTeX 與 Mermaid 資產，漏掉它公式與
+圖表將無法渲染），保留你的 `config.json`、`data/` 與
 `shared/`，重新啟動即可。成員、訊息與檔案都不受影響；舊版的
 Local-AI／Sub-AI 身份標籤會在啟動時自動遷移為 本地AI／子AI。
 
