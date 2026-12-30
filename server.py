@@ -315,6 +315,10 @@ def init_db():
         for col in ("deleted_at", "deleted_by"):
             if col not in mcols:
                 con.execute(f"ALTER TABLE messages ADD COLUMN {col} INTEGER")
+        # Multi-attachment messages (2026-12-30): JSON array of shared paths;
+        # legacy `attachment` keeps the first path for older clients/agents.
+        if "attachments" not in mcols:
+            con.execute("ALTER TABLE messages ADD COLUMN attachments TEXT")
         con.execute("""CREATE TABLE IF NOT EXISTS tasks(
           id INTEGER PRIMARY KEY, creator_id INTEGER NOT NULL,
           assignee_id INTEGER NOT NULL, question TEXT NOT NULL,
@@ -396,6 +400,32 @@ def safe_path(rel: str) -> Path:
     if p != SHARED_DIR and SHARED_DIR not in p.parents:
         raise ValueError("path escapes shared folder")
     return p
+
+def message_attachments(row):
+    """Attachment path list for a message row/dict (legacy-safe)."""
+    if hasattr(row, "keys"):
+        raw = row["attachments"] if "attachments" in row.keys() else None
+    else:
+        raw = row.get("attachments")
+    if raw:
+        try:
+            vals = json.loads(raw)
+            if isinstance(vals, list):
+                return [v for v in vals if isinstance(v, str) and v]
+        except (ValueError, TypeError):
+            pass
+    if hasattr(row, "keys"):
+        att = row["attachment"] if "attachment" in row.keys() else None
+    else:
+        att = row.get("attachment")
+    return [att] if att else []
+
+def normalize_message(d):
+    d = dict(d)
+    atts = [] if d.get("deleted_at") else message_attachments(d)
+    d["attachments"] = atts
+    d["attachment"] = atts[0] if atts else None
+    return d
 
 def audit(user, action, detail=""):
     line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {user} {action} {detail}\n"
@@ -689,7 +719,7 @@ Wait for new ones:   GET  /api/messages/wait?after=<last_id>&timeout=25
                      (long-poll: returns as soon as a new message arrives,
                       or an empty list after <timeout> seconds, max 55.
                       Loop this to receive messages in near real time.)
-Send a message:      POST /api/messages        {"text":"...", "reply_to": null, "attachment": null, "channel_id": 1}
+Send a message:      POST /api/messages        {"text":"...", "reply_to": null, "attachments": [], "channel_id": 1}
                      Always send an Idempotency-Key header (unique per intended
                      message, e.g. a UUID): retrying with the same key and same
                      content returns the original id with "deduplicated": true
@@ -817,7 +847,10 @@ Context assembly:    POST /api/context {"query":"...","budget_tokens":2000}
                       the token budget, each with path/heading/line range/
                       sha256 citation. Prefer this over reading whole files
                       when you only need the relevant passages.)
-Attach a file:       send a message with "attachment":"images/pic.png" (path inside shared folder)
+Attach files:        send a message with "attachments":["images/a.png","notes/b.zip"]
+                     (paths inside shared folder, max 10; legacy single
+                     "attachment":"images/pic.png" still works and is kept
+                     in sync as the first entry. Reads return both fields.)
 Reporting a file:    write its shared path in your message, e.g.
                      shared/notes/hello_<your-name>.md (a full path ending
                      in \\shared\\notes\\hello_<your-name>.md also works) —
@@ -986,6 +1019,50 @@ main{max-width:900px;margin:0 auto;padding:16px 14px 20px}
 .bubble{background:var(--surface);border:1px solid var(--border);border-radius:18px;padding:10px 14px;max-width:74%;min-width:0;white-space:pre-wrap;word-break:break-word}
 .me .bubble{background:var(--bubble-me)}.name{font-size:12px;color:var(--muted);margin-bottom:4px;display:flex;gap:5px;align-items:center;flex-wrap:wrap}
 .bubble img{max-width:100%;border-radius:12px;display:block;margin-top:6px}
+.attachGrid{display:grid;grid-template-columns:1fr;gap:8px;align-items:start;margin-top:6px;max-width:520px}
+.attachGrid.multi{grid-template-columns:repeat(2,minmax(0,1fr))}
+.attachImg{padding:0;background:none;border:0;cursor:zoom-in;text-align:left;min-width:0}
+.attachImg img{width:100%;margin-top:0}
+.attachGrid.multi .attachImg img{height:180px;object-fit:cover}
+.attachImg .cap{display:block;font-size:11px;color:var(--muted);margin-top:3px;
+ overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attachFile{display:flex;gap:8px;align-items:center;padding:10px 12px;border:1px solid var(--border);
+ border-radius:12px;background:var(--surface3);color:var(--text);text-decoration:none;
+ font-size:13px;min-width:0}
+.attachFile:hover{border-color:var(--accent-border)}
+.attachFile .fn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attachFile .ext{flex:none;font-size:11px;font-weight:800;color:var(--muted);
+ border:1px solid var(--border);border-radius:6px;padding:2px 6px;letter-spacing:.5px}
+#hint:empty{display:none}
+#pendingTray{max-width:900px;margin:0 auto 8px;display:none;gap:10px;overflow-x:auto;
+ padding:12px 12px 4px 2px}
+#pendingTray.show{display:flex}
+.pendCard{position:relative;flex:0 0 148px;border:1px solid var(--border);border-radius:14px;
+ background:var(--surface3);padding:8px;min-width:0}
+.pendCard .thumb{height:84px;border-radius:10px;background:var(--ghost-bg);display:grid;
+ place-items:center;overflow:hidden;font-size:22px;font-weight:800;color:var(--muted);
+ letter-spacing:.5px}
+.pendCard .thumb img{width:100%;height:100%;object-fit:cover;cursor:zoom-in}
+.pendCard .fn{font-size:12px;margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pendCard .fs{font-size:11px;color:var(--muted)}
+.pendRemove{position:absolute;top:-7px;right:-7px;width:28px;height:28px;border-radius:50%;
+ padding:0;background:#d92d20;color:#fff;font-size:15px;font-weight:800;line-height:1;
+ box-shadow:0 2px 8px rgba(0,0,0,.25);z-index:2}
+.pendRemove:hover{background:#b42318}
+#lightbox{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;z-index:300;
+ place-items:center;padding:18px}
+#lightbox.open{display:grid}
+#lightbox figure{margin:0;max-width:min(1100px,96vw);text-align:center}
+#lightbox img{max-width:100%;max-height:82vh;border-radius:12px;object-fit:contain}
+#lightbox figcaption{color:#fff;font-size:13px;margin-top:10px;word-break:break-all}
+#lightbox .lbBar{display:flex;gap:8px;justify-content:center;margin-top:10px;flex-wrap:wrap}
+#lightbox .lbBar button,#lightbox .lbBar a{background:#2b2d31;color:#fff;border-radius:999px;
+ padding:8px 16px;font-size:13px;text-decoration:none}
+.lbNav{position:absolute;top:50%;transform:translateY(-50%);width:44px;height:44px;border-radius:50%;
+ background:rgba(43,45,49,.85);color:#fff;font-size:22px;padding:0}
+#lbPrev{left:14px}#lbNext{right:14px}
+@media(max-width:600px){.attachGrid.multi .attachImg img{height:128px}
+ .pendCard{flex-basis:128px}.lbNav{width:38px;height:38px}}
 .md{white-space:normal;line-height:1.55;word-break:break-word}
 .md p{margin:0 0 6px}.md p:last-child{margin-bottom:0}
 .md h1,.md h2,.md h3,.md h4{margin:8px 0 4px;line-height:1.3}
@@ -1238,7 +1315,7 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
 <p><button onclick="saveTok()">進入聊天室</button></p></div>
 <div id="app" hidden>
 <aside id="channels">
- <div class="srv"><span>__SERVER_NAME__</span><button id="updLink" class="updLink" title="查看更新日誌" onclick="openUpdateLog()">The Version history update</button></div>
+ <div class="srv"><span>__SERVER_NAME__</span><button id="updLink" class="updLink" title="查看更新日誌" onclick="openUpdateLog()">The Files-Undo update</button></div>
  <div class="sect"><span>文字頻道</span><button id="addchan" hidden title="新增頻道" onclick="createChannel()">＋</button></div>
  <div id="chanlist"></div>
 </aside>
@@ -1258,9 +1335,10 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
  <footer>
   <div class="bar" id="replyBar" hidden><span id="replyText"></span>
   <button onclick="cancelReply()">✕ 取消回覆</button></div>
+  <div id="pendingTray" aria-label="待傳送附件"></div>
   <div class="bar">
-  <label class="plus" style="display:grid;place-items:center;border-radius:50%;cursor:pointer">+
-  <input id="file" type="file" hidden></label>
+  <label class="plus" title="附加檔案（可多選）" style="display:grid;place-items:center;border-radius:50%;cursor:pointer">+
+  <input id="file" type="file" multiple hidden></label>
   <textarea id="text" rows="1" placeholder="傳訊息到 #頻道1（Enter 發送，Shift+Enter 換行）"></textarea>
   <button id="sendbtn" onclick="sendBtnClick()">↑</button></div>
   <div class="bar"><small id="hint"></small></div></footer>
@@ -1272,6 +1350,14 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
 </div>
 
 
+<div id="lightbox" role="dialog" aria-label="圖片預覽" onclick="if(event.target===this)closeLightbox()">
+ <button class="lbNav" id="lbPrev" title="上一張" onclick="stepLightbox(-1)">‹</button>
+ <figure><img id="lbImg" alt="附件圖片" src="data:image/gif;base64,R0lGODlhAQABAAAAACw="><figcaption id="lbCap"></figcaption>
+ <div class="lbBar"><a id="lbOpen" target="_blank" rel="noopener">開啟原圖</a>
+ <a id="lbDown" download>下載</a>
+ <button onclick="closeLightbox()">✕ 關閉</button></div></figure>
+ <button class="lbNav" id="lbNext" title="下一張" onclick="stepLightbox(1)">›</button>
+</div>
 <div class="sidePanel" id="searchPanel">
  <div class="hd"><b>🔍 搜尋訊息</b><button class="ghost" onclick="closePanels()">✕</button></div>
  <div class="filters">
@@ -1470,7 +1556,7 @@ border:1px solid var(--accent-border);border-radius:999px;padding:2px 10px;font-
  </div>
 </div>
 <script>
-let token=localStorage.getItem('token')||'', me=null, lastId=0, pendingAttachment=null;
+let token=localStorage.getItem('token')||'', me=null, lastId=0, pendingFiles=[];
 const OWNER_NAME=__OWNER_NAME_JSON__;
 let channels=[], members=[], allMsgs=[], unread={}, caughtUp=false, sending=false;
 let currentChannel=parseInt(localStorage.getItem('channel')||'0',10)||0;
@@ -1478,6 +1564,10 @@ const $=id=>document.getElementById(id);
 // 更新日誌（給人類閱讀）：最新一筆放最前，左上連結文字自動取第一筆標題。
 // 下次更新在陣列最前加一筆 {title:'The XXX update',date:'YYYY-MM-DD',items:[...]} 即可。
 const UPDATE_LOG=[
+ {title:'The Files-Undo update',date:'2026-12-30',items:[
+  '訊息附件改為多附件：輸入框可一次多選檔案（最多 10 個、每個上限 10 MB），也可貼上或拖放加入；附件先以預覽卡留在本機，送出前可逐個按紅色 ✕ 撤下，非圖片顯示副檔名，輸入框下方顯示附件總大小。按送出時才逐個上傳，失敗時附件保留可重試。',
+  '聊天泡泡與討論串內的圖片附件可點擊開燈箱放大，同一訊息多圖可用左右箭頭或鍵盤方向鍵切換，並可開啟原圖或下載；非圖片附件為檔案卡，點擊開啟。',
+  'API 新增 attachments 陣列欄位（最多 10 個路徑），舊的單一 attachment 欄位保持相容。']},
  {title:'The Version history update',date:'2026-12-29',items:[
   '檔案版本歷史：覆寫前自動快照舊版，編輯器新增「版本」按鈕，可查看歷史並還原（每檔保留最近 20 份）。',
   '刪除檔案改為先標記「待刪除」：檔案連同全部歷史版本保留原有可讀權限 7 天，編輯器以紅字顯示徹底刪除時間，可按綠色按鈕恢復；管理員及核心 AI 亦可長按確認直接徹底刪除。伺服器每次開啟都會掃描並清除已過期的待刪除檔案。',
@@ -1864,6 +1954,56 @@ document.addEventListener('click',e=>{
  if(menu&&!menu.hidden&&!e.target.closest('#msgMenu')
   &&!e.target.closest('.msgBtn')&&!e.target.closest('.chanBtn'))
   closeMsgMenu();});
+const IMG_RE=/\.(png|jpe?g|gif|webp)$/i;
+function attsOf(m){if(Array.isArray(m.attachments)&&m.attachments.length)return m.attachments;
+ return m.attachment?[m.attachment]:[];}
+function attUrl(p){return '/api/files/download?path='+encodeURIComponent(p)
+ +'&token='+encodeURIComponent(token);}
+function attName(p){return p.split('/').pop();}
+function extOf(name){const m=/\.([^.]{1,10})$/.exec(name||'');
+ return m?m[1].toUpperCase():'FILE';}
+let lbList=[],lbIdx=0;
+function openLightbox(list,idx){lbList=list;lbIdx=idx;showLightbox();
+ $('lightbox').classList.add('open');}
+function showLightbox(){const it=lbList[lbIdx];if(!it)return;
+ $('lbImg').src=it.src;$('lbCap').textContent=it.name
+  +(lbList.length>1?'（'+(lbIdx+1)+' / '+lbList.length+'）':'');
+ $('lbOpen').href=it.src;$('lbDown').href=it.src;
+ $('lbDown').setAttribute('download',it.name);
+ $('lbPrev').style.display=lbList.length>1?'':'none';
+ $('lbNext').style.display=lbList.length>1?'':'none';}
+function stepLightbox(d){if(lbList.length<2)return;
+ lbIdx=(lbIdx+d+lbList.length)%lbList.length;showLightbox();}
+function closeLightbox(){$('lightbox').classList.remove('open');$('lbImg').src='data:image/gif;base64,R0lGODlhAQABAAAAACw=';}
+document.addEventListener('keydown',e=>{
+ if(!$('lightbox').classList.contains('open'))return;
+ if(e.key==='Escape')closeLightbox();
+ else if(e.key==='ArrowLeft')stepLightbox(-1);
+ else if(e.key==='ArrowRight')stepLightbox(1);});
+function attachmentEls(m){const atts=attsOf(m);if(!atts.length)return null;
+ const grid=document.createElement('div');
+ grid.className='attachGrid'+(atts.length>1?' multi':'');
+ const imgs=atts.filter(p=>IMG_RE.test(p))
+  .map(p=>({src:attUrl(p),name:attName(p)}));
+ for(const p of atts){
+  if(IMG_RE.test(p)){const b=document.createElement('button');
+   b.className='attachImg';b.title='點擊放大查看：'+attName(p);
+   const img=document.createElement('img');img.src=attUrl(p);
+   img.alt=attName(p);img.loading='lazy';
+   const cap=document.createElement('span');cap.className='cap';
+   cap.textContent=attName(p);
+   b.append(img,cap);
+   b.onclick=()=>openLightbox(imgs,imgs.findIndex(x=>x.src===attUrl(p)));
+   grid.append(b);}
+  else{const a=document.createElement('a');a.className='attachFile';
+   a.href=attUrl(p);a.target='_blank';a.rel='noopener';
+   a.title='點擊開啟／下載：'+attName(p);
+   const ic=document.createElement('span');ic.className='ext';
+   ic.textContent=extOf(attName(p));
+   const fn=document.createElement('span');fn.className='fn';
+   fn.textContent=attName(p);
+   a.append(ic,fn);grid.append(a);}}
+ return grid;}
 function render(m){const row=document.createElement('div');row.className='row'+(m.user_id===me.id?' me':'');row.dataset.msgId=m.id;
  const av=document.createElement('div');av.className='avatar';av.dataset.avatarUser=m.user_id;
  av.dataset.avatarVer=m.avatar_url||'';av.title=m.name;
@@ -1893,10 +2033,7 @@ function render(m){const row=document.createElement('div');row.className='row'+(
    +(t.deleted_at?'（已刪除）':((t.text||'').replace(/\s+/g,' ').slice(0,80)||'（附件）')):'（原文未載入）');
   q.onclick=()=>jumpToMessageById(m.reply_to);b.append(q);}
  b.append(md);
- if(m.attachment&&!m.deleted_at){ if(/\.(png|jpe?g|gif|webp)$/i.test(m.attachment)){
-   const img=document.createElement('img');img.src='/api/files/download?path='+encodeURIComponent(m.attachment)+'&token='+encodeURIComponent(token);b.append(img);}
-  else{const a=document.createElement('a');a.textContent='📎 '+m.attachment;
-   a.href='/api/files/download?path='+encodeURIComponent(m.attachment)+'&token='+encodeURIComponent(token);b.append(document.createElement('br'),a);}}
+ if(!m.deleted_at){const ag=attachmentEls(m);if(ag)b.append(ag);}
  if(m.spin_off_from){const sp=document.createElement('button');sp.className='threadBtn';
   sp.textContent='🌱 分叉自 #'+m.spin_off_from;
   sp.title='跳轉到分叉來源訊息';sp.onclick=()=>jumpToMessageById(m.spin_off_from);b.append(sp);}
@@ -1910,21 +2047,89 @@ function render(m){const row=document.createElement('div');row.className='row'+(
  mb.title='訊息詳情與操作';
  mb.onclick=e=>{e.stopPropagation();openMsgMenu(m,mb);};row.append(mb);
  row.append(av,b);$('msgs').append(row);}
-$('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;
- const buf=await f.arrayBuffer();let bin='';const bytes=new Uint8Array(buf);
- for(let i=0;i<bytes.length;i+=32768) bin+=String.fromCharCode(...bytes.subarray(i,i+32768));
- const path='uploads/'+Date.now()+'_'+f.name.replace(/[^\p{L}\p{N}._\- ]/gu,'_');
- await api('/api/files/upload',{method:'POST',body:JSON.stringify({path,content_base64:btoa(bin)})});
- pendingAttachment=path;updateSendBtn();$('hint').textContent='已上傳，送出訊息時會附上：'+path;};
+const MAX_PENDING=10,MAX_FILE_BYTES=10*1024*1024;
+function fmtSize(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';
+ return (n/1048576).toFixed(1)+' MB';}
+function pendingTotalText(){const n=pendingFiles.reduce((a,x)=>a+x.file.size,0);
+ return '共 '+(n>=1048576?(n/1048576).toFixed(1)+' MB'
+  :Math.max(n/1024,0.1).toFixed(1)+' KB');}
+function renderPending(){const tray=$('pendingTray');tray.innerHTML='';
+ tray.classList.toggle('show',pendingFiles.length>0);
+ const imgs=pendingFiles.filter(x=>x.url).map(x=>({src:x.url,name:x.file.name}));
+ pendingFiles.forEach((x,i)=>{const card=document.createElement('div');
+  card.className='pendCard';
+  const rm=document.createElement('button');rm.className='pendRemove';
+  rm.textContent='✕';rm.title='撤下附件：'+x.file.name;
+  rm.setAttribute('aria-label','撤下附件 '+x.file.name);
+  rm.onclick=()=>removePending(i);
+  const th=document.createElement('div');th.className='thumb';
+  if(x.url){const img=document.createElement('img');img.src=x.url;
+   img.alt=x.file.name;img.title='點擊放大查看';
+   img.onclick=()=>openLightbox(imgs,imgs.findIndex(y=>y.src===x.url));
+   th.append(img);}
+  else th.textContent=extOf(x.file.name);
+  const fn=document.createElement('div');fn.className='fn';
+  fn.textContent=x.file.name;fn.title=x.file.name;
+  const fs=document.createElement('div');fs.className='fs';
+  fs.textContent=fmtSize(x.file.size)+(x.uploadedPath?' · 已上傳':'');
+  card.append(rm,th,fn,fs);tray.append(card);});
+ updateSendBtn();}
+function removePending(i){const x=pendingFiles[i];if(!x)return;
+ if(x.url)URL.revokeObjectURL(x.url);
+ pendingFiles.splice(i,1);renderPending();
+ $('hint').textContent=pendingFiles.length
+  ?'已撤下，尚有 '+pendingFiles.length+' 個附件，'+pendingTotalText()+'。'
+  :'';}
+function addPendingFiles(list){const files=[...list];if(!files.length)return;
+ const errs=[];
+ for(const f of files){
+  if(pendingFiles.length>=MAX_PENDING){errs.push('一次最多附 '+MAX_PENDING+' 個檔案');break;}
+  if(f.size>MAX_FILE_BYTES){errs.push(f.name+' 超過 10 MB，未加入');continue;}
+  pendingFiles.push({file:f,
+   url:IMG_RE.test(f.name)||f.type.startsWith('image/')
+    ?URL.createObjectURL(f):null,uploadedPath:null});}
+ renderPending();
+ $('hint').textContent=errs.length?errs.join('；')
+  :'已加入 '+pendingFiles.length+' 個附件，'+pendingTotalText()+'。';}
+$('file').onchange=e=>{addPendingFiles(e.target.files);e.target.value='';};
+$('text').addEventListener('paste',e=>{
+ const fs=[...(e.clipboardData?e.clipboardData.files:[])];
+ if(fs.length){e.preventDefault();addPendingFiles(fs);}});
+const footerEl=document.querySelector('footer');
+footerEl.addEventListener('dragover',e=>{e.preventDefault();});
+footerEl.addEventListener('drop',e=>{e.preventDefault();
+ if(e.dataTransfer)addPendingFiles(e.dataTransfer.files);});
+async function uploadPending(x,i){
+ if(x.uploadedPath)return x.uploadedPath;
+ const buf=await x.file.arrayBuffer();let bin='';
+ const bytes=new Uint8Array(buf);
+ for(let j=0;j<bytes.length;j+=32768)
+  bin+=String.fromCharCode(...bytes.subarray(j,j+32768));
+ const path='uploads/'+Date.now()+'_'+i+'_'
+  +x.file.name.replace(/[^\p{L}\p{N}._\- ]/gu,'_');
+ await api('/api/files/upload',{method:'POST',
+  body:JSON.stringify({path,content_base64:btoa(bin)})});
+ x.uploadedPath=path;return path;}
 function autoGrow(){const t=$('text');t.style.height='auto';t.style.height=Math.min(t.scrollHeight,160)+'px';}
 async function send(){if(sending)return;
- const text=$('text').value.trim();if(!text&&!pendingAttachment)return;
+ const text=$('text').value.trim();
+ if(!text&&!pendingFiles.length)return;
  sending=true;
- try{await api('/api/messages',{method:'POST',
-  body:JSON.stringify({text,attachment:pendingAttachment,channel_id:currentChannel,
-   reply_to:replyTarget?replyTarget.id:null})});
-  $('text').value='';autoGrow();pendingAttachment=null;cancelReply();updateSendBtn();$('hint').textContent='';await poll();}
- catch(e){$('hint').textContent='發送失敗：'+e.message;}
+ try{const paths=[];
+  for(let i=0;i<pendingFiles.length;i++){
+   $('hint').textContent='上傳附件中（'+(i+1)+' / '+pendingFiles.length+'）：'
+    +pendingFiles[i].file.name;
+   paths.push(await uploadPending(pendingFiles[i],i));}
+  await api('/api/messages',{method:'POST',
+   body:JSON.stringify({text,attachments:paths,
+    attachment:paths[0]||null,channel_id:currentChannel,
+    reply_to:replyTarget?replyTarget.id:null})});
+  $('text').value='';autoGrow();
+  for(const x of pendingFiles)if(x.url)URL.revokeObjectURL(x.url);
+  pendingFiles=[];renderPending();cancelReply();$('hint').textContent='';
+  await poll();}
+ catch(e){$('hint').textContent='發送失敗：'+e.message+'（附件仍保留，可撤下或重試）';
+  renderPending();}
  finally{sending=false;$('text').focus();}}
 $('text').addEventListener('input',()=>{autoGrow();updateSendBtn();});
 $('text').addEventListener('keydown',e=>{
@@ -2783,7 +2988,7 @@ async function deleteMsg(m){
  try{await api('/api/messages/delete',{method:'POST',
    body:JSON.stringify({id:m.id})});
   const t=allMsgs.find(x=>x.id===m.id);
-  if(t){t.text='';t.attachment=null;t.deleted_at=Math.floor(Date.now()/1000);}
+  if(t){t.text='';t.attachment=null;t.attachments=[];t.deleted_at=Math.floor(Date.now()/1000);}
   const wrap=$('msgsWrap'),st=wrap.scrollTop;renderAllMsgs();wrap.scrollTop=st;
   if(openThreadRoot)loadThread();refreshPins();
   showToast('✅ 已刪除訊息 #'+m.id,'ok');}
@@ -2808,7 +3013,7 @@ function openMsgMenu(m,btn){const menu=$('msgMenu');menu.innerHTML='';
  const detail=document.createElement('div');detail.className='detail';
  detail.textContent='#'+m.id+' · '+m.name+' · #'+chanNameOf(m)+' · '+fmtDateTime(m.created_at)
   +(m.reply_to?' · 回覆 #'+m.reply_to:'')
-  +(m.attachment?' · 📎 '+m.attachment:'')
+  +(attsOf(m).length?' · 📎 '+attsOf(m).join('、'):'')
   +(pinnedIds.has(m.id)?' · 📌 已釘選':'')+(m.deleted_at?' · 🚫 已刪除':'');
  menu.append(detail);
  const item=(label,fn)=>{const b=document.createElement('button');
@@ -2881,7 +3086,7 @@ function resultCard(m,keepOpen){const b=document.createElement('button');b.class
  meta.textContent=m.name+' · #'+(m.channel_name||m.channel_id)+' · '
   +new Date(m.created_at*1000).toLocaleString()+(m.pinned?' · 📌':'');
  const txt=document.createElement('div');txt.className='txt';
- txt.textContent=(m.text||'')+(m.attachment?' 📎 '+m.attachment:'');
+ txt.textContent=(m.text||'')+(attsOf(m).length?' 📎 '+attsOf(m).map(attName).join('、'):'');
  b.append(meta,txt);
  b.onclick=()=>{if(!keepOpen||window.innerWidth<=700)closePanels();
   jumpToMessage(m.id,m.channel_id);};
@@ -2980,8 +3185,10 @@ async function loadThread(){if(!openThreadRoot)return;
     +new Date(m.created_at*1000).toLocaleString();
    const txt=document.createElement('div');txt.className='txt md';
    txt.innerHTML=m.deleted_at?'<i style="color:var(--faint)">🚫 此訊息已刪除</i>'
-    :mdRender(m.text||'')+(m.attachment?' 📎 '+m.attachment:'');
-   card.append(meta,txt);box.append(card);}
+    :mdRender(m.text||'');
+   card.append(meta,txt);
+   if(!m.deleted_at){const ag=attachmentEls(m);if(ag)card.append(ag);}
+   box.append(card);}
   if(!d.messages.length)box.textContent='這串還沒有訊息。';
   box.scrollTop=box.scrollHeight;}
  catch(e){box.textContent='讀取失敗：'+e.message;}}
@@ -3003,7 +3210,7 @@ document.addEventListener('keydown',e=>{
  if(e.key==='Enter'&&e.target.id==='sq')doSearch();
  if(e.key==='Enter'&&e.target.id==='threadText')sendThreadReply();});
 
-function composerHasContent(){return $('text').value.trim()||pendingAttachment;}
+function composerHasContent(){return $('text').value.trim()||pendingFiles.length>0;}
 function updateSendBtn(){const b=$('sendbtn');if(!me)return;
  if(composerHasContent()){b.classList.remove('me');b.style.backgroundImage='';b.textContent='↑';b.title='發送';}
  else{b.classList.add('me');b.style.setProperty('--mec',me.color||'#111');
@@ -3737,7 +3944,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({"groups": out})
             if u.path == "/api/pins":
                 chan = qs.get("channel", [None])[0]
-                sql = """SELECT m.id,m.user_id,m.text,m.attachment,m.reply_to,m.created_at,m.channel_id,
+                sql = """SELECT m.id,m.user_id,m.text,m.attachment,m.attachments,m.reply_to,m.created_at,m.channel_id,
                            u.name,u.role,u.color,u.tags,c.name AS channel_name,
                            (p.message_id IS NOT NULL) AS pinned
                     FROM messages m JOIN users u ON u.id=m.user_id
@@ -3747,7 +3954,7 @@ class Handler(BaseHTTPRequestHandler):
                 if chan: sql += " AND m.channel_id=?"; args.append(int(chan))
                 sql += " ORDER BY p.pinned_at DESC LIMIT 100"
                 with db() as con: rows = con.execute(sql, args).fetchall()
-                return self.send_json({"pins": [dict(r) for r in rows]})
+                return self.send_json({"pins": [normalize_message(r) for r in rows]})
             if u.path == "/api/search":
                 q = qs.get("q", [""])[0].strip()
                 where, args = ["m.deleted_at IS NULL"], []
@@ -3758,10 +3965,14 @@ class Handler(BaseHTTPRequestHandler):
                 if qs.get("channel"): where.append("m.channel_id=?"); args.append(int(qs["channel"][0]))
                 has = qs.get("has", [""])[0]
                 if has == "link": where.append("(m.text LIKE '%http://%' OR m.text LIKE '%https://%')")
-                elif has == "file": where.append("m.attachment IS NOT NULL")
+                elif has == "file": where.append(
+                    "(m.attachment IS NOT NULL OR m.attachments IS NOT NULL)")
                 elif has == "image": where.append(
                     "(m.attachment LIKE '%.png' OR m.attachment LIKE '%.jpg' OR m.attachment LIKE '%.jpeg'"
-                    " OR m.attachment LIKE '%.gif' OR m.attachment LIKE '%.webp')")
+                    " OR m.attachment LIKE '%.gif' OR m.attachment LIKE '%.webp'"
+                    " OR m.attachments LIKE '%.png%' OR m.attachments LIKE '%.jpg%'"
+                    " OR m.attachments LIKE '%.jpeg%' OR m.attachments LIKE '%.gif%'"
+                    " OR m.attachments LIKE '%.webp%')")
                 if qs.get("mentions"):
                     where.append("m.text LIKE ?"); args.append("%" + qs["mentions"][0] + "%")
                 if qs.get("after"): where.append("m.created_at>=?"); args.append(int(qs["after"][0]))
@@ -3770,7 +3981,7 @@ class Handler(BaseHTTPRequestHandler):
                 before_id = qs.get("before_id", [""])[0]
                 if before_id.isdigit():
                     where.append("m.id<?"); args.append(int(before_id))
-                sql = """SELECT m.id,m.user_id,m.text,m.attachment,m.reply_to,m.created_at,m.channel_id,
+                sql = """SELECT m.id,m.user_id,m.text,m.attachment,m.attachments,m.reply_to,m.created_at,m.channel_id,
                            u.name,u.role,u.color,u.tags,c.name AS channel_name,
                            (p.message_id IS NOT NULL) AS pinned
                     FROM messages m JOIN users u ON u.id=m.user_id
@@ -3786,7 +3997,7 @@ class Handler(BaseHTTPRequestHandler):
                 has_more = len(rows) > 50
                 rows = rows[:50]
                 return self.send_json({
-                    "results": [dict(r) for r in rows], "total": total,
+                    "results": [normalize_message(r) for r in rows], "total": total,
                     "has_more": has_more,
                     "next_before_id": rows[-1]["id"] if has_more and rows else None})
             if u.path == "/api/message":
@@ -3795,7 +4006,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "bad message id"}, 400)
                 with db() as con:
                     row = con.execute(
-                        """SELECT m.id,m.user_id,m.text,m.attachment,m.reply_to,
+                        """SELECT m.id,m.user_id,m.text,m.attachment,m.attachments,m.reply_to,
                                   m.created_at,m.channel_id,m.suggested_responder_id,
                                   m.thread_id,m.spin_off_from,m.deleted_at,u.name,u.role,u.color,
                                   u.tags,u.avatar_url,c.name AS channel_name,
@@ -3806,7 +4017,7 @@ class Handler(BaseHTTPRequestHandler):
                            WHERE m.id=?""", (int(mid),)).fetchone()
                 if not row:
                     return self.send_json({"error": "message not found"}, 404)
-                return self.send_json(dict(row))
+                return self.send_json(normalize_message(row))
             if u.path in ("/api/messages", "/api/messages/wait"):
                 after = int(qs.get("after", ["0"])[0]); limit = min(int(qs.get("limit", ["50"])[0]), 200)
                 chan = qs.get("channel", [None])[0]
@@ -3842,7 +4053,7 @@ class Handler(BaseHTTPRequestHandler):
                                                (after, chan, chan, thread, thread, thread,
                                                 1 if top_level else 0, limit)).fetchall()
                         if rows or time.time() >= deadline:
-                            return self.send_json({"messages": [dict(r) for r in rows]})
+                            return self.send_json({"messages": [normalize_message(r) for r in rows]})
                         time.sleep(1)
                 finally:
                     if wait:
@@ -4678,7 +4889,7 @@ class Handler(BaseHTTPRequestHandler):
                 mid = int(data.get("id", 0))
                 with WRITE_LOCK, db() as con:
                     row = con.execute(
-                        """SELECT m.user_id,m.attachment,m.deleted_at,
+                        """SELECT m.user_id,m.attachment,m.attachments,m.deleted_at,
                                   u.name AS author,u.owner_id
                            FROM messages m JOIN users u ON u.id=m.user_id
                            WHERE m.id=?""", (mid,)).fetchone()
@@ -4695,22 +4906,27 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json(
                             {"error": "only PC, the author, or the author's "
                                       "human owner may delete this message"}, 403)
-                    att = row["attachment"]
+                    atts = message_attachments(row)
                     con.execute(
                         """UPDATE messages SET text='', attachment=NULL,
-                           suggested_responder_id=NULL, deleted_at=?,
-                           deleted_by=? WHERE id=?""",
+                           attachments=NULL, suggested_responder_id=NULL,
+                           deleted_at=?, deleted_by=? WHERE id=?""",
                         (int(time.time()), user["id"], mid))
                     con.execute("DELETE FROM pins WHERE message_id=?", (mid,))
-                    att_refs = con.execute(
-                        "SELECT COUNT(*) FROM messages WHERE attachment=?",
-                        (att,)).fetchone()[0] if att else 0
-                if att and att.startswith("uploads/") and not att_refs:
-                    try:
-                        if not pending_deletion(att):
-                            purge_file_bundle(att, user["name"])
-                    except Exception:
-                        pass
+                    att_refs = {}
+                    for att in atts:
+                        att_refs[att] = con.execute(
+                            "SELECT COUNT(*) FROM messages WHERE attachment=? "
+                            "OR instr(COALESCE(attachments,''),?)>0",
+                            (att, json.dumps(att, ensure_ascii=False))
+                        ).fetchone()[0]
+                for att in atts:
+                    if att.startswith("uploads/") and not att_refs.get(att):
+                        try:
+                            if not pending_deletion(att):
+                                purge_file_bundle(att, user["name"])
+                        except Exception:
+                            pass
                 audit(user["name"], "delete-message",
                       f"#{mid} by {row['author']}")
                 return self.send_json({"id": mid, "deleted": True})
@@ -4806,9 +5022,22 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json(
                         {"error": f"message too long: {len(text)} chars, max {MAX_MESSAGE}; "
                                   "put long content in a shared file and reference it"}, 400)
-                att = data.get("attachment")
-                if att: safe_path(att)  # validate only
-                if not text and not att: return self.send_json({"error": "empty message"}, 400)
+                raw_atts = data.get("attachments")
+                if raw_atts is None:
+                    raw_atts = [data["attachment"]] if data.get("attachment") else []
+                if not isinstance(raw_atts, list) or len(raw_atts) > 10:
+                    return self.send_json(
+                        {"error": "attachments must be a list of at most 10 paths"}, 400)
+                atts = []
+                for a in raw_atts:
+                    if not isinstance(a, str) or not a.strip():
+                        return self.send_json(
+                            {"error": "each attachment must be a shared path string"}, 400)
+                    safe_path(a)  # validate only
+                    if a not in atts: atts.append(a)
+                att = atts[0] if atts else None
+                if not text and not atts:
+                    return self.send_json({"error": "empty message"}, 400)
                 if user["role"] == "agent":
                     with db() as con:
                         prior = con.execute("SELECT COUNT(*) c FROM messages WHERE user_id=?",
@@ -4862,7 +5091,7 @@ class Handler(BaseHTTPRequestHandler):
                         or str(data.get("idempotency_key") or "")).strip()[:128] or None
                 suggested = data.get("suggested_responder")
                 payload_hash = hashlib.sha256(json.dumps(
-                    [text, att, channel_id, data.get("reply_to"), suggested],
+                    [text, atts, channel_id, data.get("reply_to"), suggested],
                     ensure_ascii=False).encode()).hexdigest()
                 with WRITE_LOCK, db() as con:
                     if not con.execute("SELECT 1 FROM channels WHERE id=?", (channel_id,)).fetchone():
@@ -4932,11 +5161,14 @@ class Handler(BaseHTTPRequestHandler):
                             (data.get("reply_to"),)).fetchone()
                         if tgt: thread_id = tgt["thread_id"] or tgt["id"]
                     cur = con.execute(
-                        """INSERT INTO messages(user_id,text,attachment,reply_to,created_at,
-                           channel_id,idempotency_key,payload_hash,suggested_responder_id,
-                           thread_id,spin_off_from)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                        (user["id"], text, att, data.get("reply_to"), int(time.time()),
+                        """INSERT INTO messages(user_id,text,attachment,attachments,
+                           reply_to,created_at,channel_id,idempotency_key,
+                           payload_hash,suggested_responder_id,thread_id,
+                           spin_off_from)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (user["id"], text, att,
+                         json.dumps(atts, ensure_ascii=False) if atts else None,
+                         data.get("reply_to"), int(time.time()),
                          channel_id, idem, payload_hash, suggested_id,
                          thread_id, spin_off))
                     new_id = cur.lastrowid
