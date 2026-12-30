@@ -2095,10 +2095,11 @@ $('file').onchange=e=>{addPendingFiles(e.target.files);e.target.value='';};
 $('text').addEventListener('paste',e=>{
  const fs=[...(e.clipboardData?e.clipboardData.files:[])];
  if(fs.length){e.preventDefault();addPendingFiles(fs);}});
-const footerEl=document.querySelector('footer');
-footerEl.addEventListener('dragover',e=>{e.preventDefault();});
-footerEl.addEventListener('drop',e=>{e.preventDefault();
- if(e.dataTransfer)addPendingFiles(e.dataTransfer.files);});
+window.addEventListener('dragover',e=>{e.preventDefault();});
+window.addEventListener('drop',e=>{e.preventDefault();
+ if(e.target.closest&&e.target.closest('#editor'))return;
+ if(e.dataTransfer&&e.dataTransfer.files.length)
+  addPendingFiles(e.dataTransfer.files);});
 async function uploadPending(x,i){
  if(x.uploadedPath)return x.uploadedPath;
  const buf=await x.file.arrayBuffer();let bin='';
